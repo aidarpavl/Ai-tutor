@@ -324,7 +324,7 @@ class HFBackend:
 
         model_id = os.getenv("MODEL_ID", DEFAULT_MODEL_ID)
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
-        dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+        dtype = torch.float16 if torch.cuda.is_available() else getattr(torch, os.getenv("QWEN_DTYPE", "bfloat16"))
         try:
             from transformers import AutoModelForCausalLM
             model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype)

@@ -109,6 +109,12 @@ def new_recovery_code() -> str:
     return "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3))
 
 
+def qwen_available() -> bool:
+    """Можно ли запустить Qwen3.5-0.8B прямо в этом процессе (установлены torch и transformers)."""
+    import importlib.util
+    return all(importlib.util.find_spec(m) is not None for m in ("torch", "transformers"))
+
+
 def init_db() -> None:
     with _lock, db() as con:
         con.executescript(SCHEMA)
@@ -121,7 +127,7 @@ def init_db() -> None:
             if not os.getenv("ADMIN_PASSWORD"):
                 print(f"\n*** Создан администратор: логин «{login}», пароль «{password}» — смените его! ***\n",
                       flush=True)
-        defaults = {"mode": "claude" if os.getenv("ANTHROPIC_API_KEY") else "local",
+        defaults = {"mode": "claude" if os.getenv("ANTHROPIC_API_KEY") else ("qwen" if qwen_available() else "local"),
                     "anthropic_model": "claude-haiku-5-5",
                     "tutor_url": os.getenv("TUTOR_URL", "http://localhost:8000"),
                     "teacher_code": secrets.token_hex(3).upper()}
@@ -533,13 +539,34 @@ def ask_local(task, student_answer, subject, lang, correct_answer="") -> dict:
     return resp.json()
 
 
+_qwen = None
+_qwen_lock = threading.Lock()
+
+
+def ask_qwen(task, student_answer, subject, lang, correct_answer="") -> dict:
+    """Qwen3.5-0.8B внутри приложения — тот же конвейер, что в сервисе для жюри (app/tutor.py):
+    промпт → модель → проверка утечки и языка → повтор → санитайзер."""
+    global _qwen
+    if not qwen_available():
+        raise Err(503, "qwen_not_installed")
+    with _qwen_lock:
+        if _qwen is None:
+            os.environ.setdefault("MODEL_ID", "Qwen/Qwen3.5-0.8B")
+            from app.tutor import Tutor
+            _qwen = Tutor(backend="hf", fewshot_k=int(os.getenv("FEWSHOT_K", "1")))
+        row = {"subject": subject, "language": lang, "task": task,
+               "correct_answer": correct_answer or "?", "student_answer": student_answer or "?"}
+        ans, _raw = _qwen.answer(row)
+    return ans.to_dict()
+
+
 def tutor_reply(task, student_answer, subject, lang, correct_answer="") -> dict:
     """Подсказка без ответа. Верный ответ (известный или вычисленный Claude) маскируется."""
     lang = "kk" if lang == "kk" else "ru"
     mode = setting("mode", "local")
     try:
-        data = ask_claude(task, student_answer, subject, lang, correct_answer) if mode == "claude" \
-            else ask_local(task, student_answer, subject, lang, correct_answer)
+        ask = {"claude": ask_claude, "qwen": ask_qwen}.get(mode, ask_local)
+        data = ask(task, student_answer, subject, lang, correct_answer)
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001 — сеть, таймаут, сервис не запущен
@@ -783,7 +810,7 @@ def admin_set_settings(body: SettingsIn, user=Depends(need_role("admin"))):
         for k, v in body.model_dump().items():
             if v is None:
                 continue
-            if k == "mode" and v not in ("claude", "local"):
+            if k == "mode" and v not in ("claude", "local", "qwen"):
                 raise Err(400, "bad_mode")
             con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (k, v.strip()))

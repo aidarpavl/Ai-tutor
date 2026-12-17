@@ -1,7 +1,7 @@
 """🤖 Робот-ұстаз — Streamlit-версия школьной платформы.
 
-Запуск локально:   streamlit run streamlit_app/streamlit_app.py
-Streamlit Cloud:   Main file path = streamlit_app/streamlit_app.py
+Запуск локально:   streamlit run streamlit_app/streamlit_app.py   (в репозитории ai-tutor: streamlit run app.py)
+Streamlit Cloud:   Main file path = streamlit_app/streamlit_app.py  (в репозитории ai-tutor: app.py)
                    Secrets: ANTHROPIC_API_KEY, ADMIN_PASSWORD (см. .streamlit/secrets.toml.example)
 
 Логика (аккаунты, классы, баллы 3/2/1/0, журнал, рейтинг, подсказки без ответа) — та же, что в
@@ -19,7 +19,8 @@ from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
 
-ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+ROOT = next(p for p in (HERE, HERE.parent) if (p / "school" / "server.py").exists())   # корень проекта
 sys.path.insert(0, str(ROOT))
 
 st.set_page_config(page_title="Робот-ұстаз", page_icon="🤖", layout="wide", initial_sidebar_state="auto")
@@ -38,7 +39,7 @@ from pydantic import ValidationError  # noqa: E402
 
 import school.server as S  # noqa: E402
 
-robot_component = components.declare_component("robot_ustaz", path=str(Path(__file__).parent / "robot_component"))
+robot_component = components.declare_component("robot_ustaz", path=str(HERE / "robot_component"))
 
 # ===================================================================== тексты ҚАЗ / РУС
 TX = {
@@ -70,7 +71,7 @@ TX = {
   top="🏆 Үздіктер", bottom="📉 Төмен ұпайлар", recs="Ұсыныстар", ai_advice="🤖 ЖИ-кеңес", reset_pass="Құпиясөзді жаңарту",
   remove="Сыныптан шығару", student_col="Оқушы", my_place="Сыныптағы орның: {r} / {n}", download_csv="📥 Журналды жүктеу (CSV)",
   users="Пайдаланушылар", make_teacher="Мұғалім ету", make_student="Оқушы ету", settings="Баптаулар", source="Кеңес көзі",
-  mode_local="Жергілікті модель Qwen3.5-0.8B (/tutor)", mode_claude="Claude API", api_key="Anthropic API кілті",
+  mode_local="Qwen3.5-0.8B бөлек сервисте (/tutor, Docker)", mode_claude="Claude API", mode_qwen="Qwen3.5-0.8B осы қолданбаның ішінде", api_key="Anthropic API кілті",
   key_set="Кілт сақталған ({h}). Ауыстыру үшін жаңасын енгізіңіз.", key_none="Кілт енгізілмеген.", model="Claude моделі",
   tutor_url="Репетитор сервисінің мекенжайы", save="Сақтау", saved="Сақталды ✅", change_pass="Құпиясөзді ауыстыру",
   backup="💾 Базаның көшірмесі", backup_dl="📥 school.db жүктеу", restore_db="📤 Көшірмені қалпына келтіру",
@@ -107,7 +108,7 @@ TX = {
   top="🏆 Топ лучших", bottom="📉 Низкие баллы", recs="Рекомендации", ai_advice="🤖 ИИ-совет", reset_pass="Сбросить пароль",
   remove="Исключить из класса", student_col="Ученик", my_place="Твоё место в классе: {r} из {n}", download_csv="📥 Скачать журнал (CSV)",
   users="Пользователи", make_teacher="Сделать учителем", make_student="Сделать учеником", settings="Настройки", source="Источник подсказок",
-  mode_local="Локальная модель Qwen3.5-0.8B (/tutor)", mode_claude="Claude API", api_key="Ключ Anthropic API",
+  mode_local="Qwen3.5-0.8B на отдельном сервисе (/tutor, Docker)", mode_claude="Claude API", mode_qwen="Qwen3.5-0.8B внутри приложения", api_key="Ключ Anthropic API",
   key_set="Ключ сохранён ({h}). Чтобы заменить — введите новый.", key_none="Ключ не задан.", model="Модель Claude",
   tutor_url="Адрес сервиса репетитора", save="Сохранить", saved="Сохранено ✅", change_pass="Сменить пароль",
   backup="💾 Резервная копия базы", backup_dl="📥 Скачать school.db", restore_db="📤 Восстановить из копии",
@@ -123,13 +124,15 @@ ERR = {
   bad_login="Логин: 3–32 латын әрпі, сан, _ . -", login_taken="Бұл логин бос емес.", bad_teacher_code="Мұғалім коды қате.",
   bad_recovery="Логин немесе қалпына келтіру коды қате.", too_many_attempts="Тым көп әрекет. 5 минуттан кейін қайталаңыз.",
   bad_class_code="Мұндай кодпен сынып табылмады.", no_api_key="Әкімші Anthropic кілтін енгізбеген.", not_found="Табылмады.",
-  tutor_unavailable="Кеңес беру сервисі қолжетімсіз — әкімшіге хабарлаңыз.", validation="Деректерді тексеріңіз: құпиясөз кемінде 6 таңба, аты кемінде 2 таңба."),
+  tutor_unavailable="Кеңес беру сервисі қолжетімсіз — әкімшіге хабарлаңыз.",
+  qwen_not_installed="Qwen3.5-0.8B үшін torch орнатылмаған (Streamlit Cloud-та солай). Әкімші: ⚙️ Баптаулар → Claude API.", validation="Деректерді тексеріңіз: құпиясөз кемінде 6 таңба, аты кемінде 2 таңба."),
  "ru": dict(auth_required="Войдите снова.", forbidden="Нет доступа.", bad_credentials="Неверный логин или пароль.",
   not_admin="Это не аккаунт администратора.", use_admin_login="Администратор входит через вкладку «Админ».",
   bad_login="Логин: 3–32 символа, латиница, цифры, _ . -", login_taken="Этот логин уже занят.", bad_teacher_code="Неверный код учителя.",
   bad_recovery="Неверный логин или код восстановления.", too_many_attempts="Слишком много попыток. Повторите через 5 минут.",
   bad_class_code="Класс с таким кодом не найден.", no_api_key="Администратор не ввёл ключ Anthropic.", not_found="Не найдено.",
-  tutor_unavailable="Сервис подсказок недоступен — сообщите администратору.", validation="Проверьте данные: пароль от 6 символов, имя от 2 символов."),
+  tutor_unavailable="Сервис подсказок недоступен — сообщите администратору.",
+  qwen_not_installed="Для Qwen3.5-0.8B не установлен torch (на Streamlit Cloud так и есть). Администратор: ⚙️ Настройки → Claude API.", validation="Проверьте данные: пароль от 6 символов, имя от 2 символов."),
 }
 
 ss = st.session_state
@@ -546,7 +549,7 @@ def settings_page():
         if s:
             with st.form("settings"):
                 st.subheader(T("settings"))
-                mode = choose(st.radio, T("source"), ["claude", "local"], [T("mode_claude"), T("mode_local")], s["mode"])
+                mode = choose(st.radio, T("source"), ["claude", "qwen", "local"], [T("mode_claude"), T("mode_qwen"), T("mode_local")], s["mode"])
                 key = st.text_input(T("api_key"), type="password",
                                     help=T("key_set", h=s["anthropic_key_hint"]) if s["anthropic_key_set"] else T("key_none"))
                 st.caption(T("key_set", h=s["anthropic_key_hint"]) if s["anthropic_key_set"] else T("key_none"))

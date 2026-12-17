@@ -220,7 +220,7 @@ footer{color:var(--muted);text-align:center;font-size:.8rem;padding:18px}
 <!-- ===================== АДМИН ===================== -->
 <section id="vUsers" class="view hidden"><div class="card"><h3 data-i="users"></h3><div class="list" id="userList"></div></div></section>
 <section id="vSettings" class="view hidden"><div class="card"><h3 data-i="settings"></h3>
-  <label data-i="mode"></label><select id="stMode"><option value="local" data-i="modeLocal"></option><option value="claude" data-i="modeClaude"></option></select>
+  <label data-i="mode"></label><select id="stMode"><option value="claude" data-i="modeClaude"></option><option value="qwen" data-i="modeQwen"></option><option value="local" data-i="modeLocal"></option></select>
   <label data-i="apiKey"></label><input id="stKey" type="password" autocomplete="off"><div class="note" id="stKeyHint"></div>
   <label data-i="model"></label><select id="stModel"><option>claude-haiku-5-5</option><option>claude-sonnet-5-5</option><option>claude-opus-5-5</option></select>
   <label data-i="tutorUrl"></label><input id="stUrl">
@@ -262,7 +262,7 @@ const I18N = {
   attemptNow:"Әрекет №{n}. Қазір дұрыс жауап берсең: {p} ұпай.",alreadySolved:"Шешілді ✅ {p} ұпай",
   correctMsg:"Жарайсың! Дұрыс жауап. +{p} ұпай 🎉",correctSay:"Жарайсың! Жауабың дұрыс. Саған {p} ұпай.",wrongMsg:"Әзірге дұрыс емес. Кеңесті тыңда да, қайта байқап көр.",
   myPlace:"Сыныптағы орның: {r} / {n}",users:"Пайдаланушылар",makeTeacher:"Мұғалім ету",makeStudent:"Оқушы ету",settings:"Баптаулар",
-  mode:"Кеңес көзі",modeLocal:"Жергілікті модель Qwen3.5-0.8B (/tutor)",modeClaude:"Claude API (интернет)",apiKey:"Anthropic API кілті",
+  mode:"Кеңес көзі",modeLocal:"Жергілікті модель Qwen3.5-0.8B (/tutor)",modeClaude:"Claude API (интернет)",modeQwen:"Qwen3.5-0.8B осы қолданбаның ішінде",apiKey:"Anthropic API кілті",
   keyKeep:"Кілт сақталған ({h}). Ауыстыру үшін жаңасын енгізіңіз.",keyNone:"Кілт енгізілмеген.",model:"Claude моделі",tutorUrl:"Репетитор сервисінің мекенжайы",
   teacherCodeAdmin:"Мұғалімдер тіркелу кезінде осы кодты енгізеді.",save:"Сақтау",saved:"Сақталды ✅",changePass:"Құпиясөзді ауыстыру",
   newPassPrompt:"Жаңа құпиясөз (кемінде 6 таңба):",confirmDel:"Шынымен жою керек пе?",empty:"Әзірге бос.",
@@ -272,7 +272,7 @@ const I18N = {
   e_auth_required:"Қайта кіріңіз.",e_forbidden:"Рұқсат жоқ.",e_bad_credentials:"Логин немесе құпиясөз қате.",e_not_admin:"Бұл әкімші аккаунты емес.",
   e_use_admin_login:"Әкімші «Әкімші» қойындысы арқылы кіреді.",e_bad_login:"Логин: 3–32 латын әрпі, сан, _ . -",e_login_taken:"Бұл логин бос емес.",
   e_bad_teacher_code:"Мұғалім коды қате.",e_bad_recovery:"Логин немесе қалпына келтіру коды қате.",e_too_many_attempts:"Тым көп әрекет. 5 минуттан кейін қайталаңыз.",
-  e_bad_class_code:"Мұндай кодпен сынып табылмады.",e_tutor_unavailable:"Кеңес беру сервисі қолжетімсіз — әкімшіге хабарлаңыз.",e_no_api_key:"Әкімші Anthropic кілтін енгізбеген.",e_not_found:"Табылмады.",e_network:"Серверге қосылу мүмкін емес."},
+  e_bad_class_code:"Мұндай кодпен сынып табылмады.",e_tutor_unavailable:"Кеңес беру сервисі қолжетімсіз — әкімшіге хабарлаңыз.",e_qwen_not_installed:"Qwen үшін torch орнатылмаған — баптауларда Claude API таңдаңыз.",e_no_api_key:"Әкімші Anthropic кілтін енгізбеген.",e_not_found:"Табылмады.",e_network:"Серверге қосылу мүмкін емес."},
  ru:{appName:"Робот-репетитор",tagline:"Не говорю ответ — помогаю решить самому",logout:"Выйти",
   tabLogin:"Вход",tabRegister:"Регистрация",tabForgot:"Забыли пароль",tabAdmin:"Админ",
   login:"Логин",password:"Пароль",signIn:"Войти",fullName:"Имя и фамилия",loginRule:"3–32 символа: латиница, цифры, _ . -",
@@ -301,7 +301,7 @@ const I18N = {
   attemptNow:"Попытка №{n}. Если ответишь верно сейчас: {p} балл.",alreadySolved:"Решено ✅ {p} балл.",
   correctMsg:"Молодец! Ответ верный. +{p} балл. 🎉",correctSay:"Молодец! Ответ верный. Тебе {p} балла.",wrongMsg:"Пока неверно. Послушай подсказку и попробуй ещё раз.",
   myPlace:"Твоё место в классе: {r} из {n}",users:"Пользователи",makeTeacher:"Сделать учителем",makeStudent:"Сделать учеником",settings:"Настройки",
-  mode:"Источник подсказок",modeLocal:"Локальная модель Qwen3.5-0.8B (/tutor)",modeClaude:"Claude API (интернет)",apiKey:"Ключ Anthropic API",
+  mode:"Источник подсказок",modeLocal:"Локальная модель Qwen3.5-0.8B (/tutor)",modeClaude:"Claude API (интернет)",modeQwen:"Qwen3.5-0.8B внутри приложения",apiKey:"Ключ Anthropic API",
   keyKeep:"Ключ сохранён ({h}). Чтобы заменить — введите новый.",keyNone:"Ключ не задан.",model:"Модель Claude",tutorUrl:"Адрес сервиса репетитора",
   teacherCodeAdmin:"Учителя вводят этот код при регистрации.",save:"Сохранить",saved:"Сохранено ✅",changePass:"Сменить пароль",
   newPassPrompt:"Новый пароль (минимум 6 символов):",confirmDel:"Точно удалить?",empty:"Пока пусто.",
@@ -311,7 +311,7 @@ const I18N = {
   e_auth_required:"Войдите снова.",e_forbidden:"Нет доступа.",e_bad_credentials:"Неверный логин или пароль.",e_not_admin:"Это не аккаунт администратора.",
   e_use_admin_login:"Администратор входит через вкладку «Админ».",e_bad_login:"Логин: 3–32 символа, латиница, цифры, _ . -",e_login_taken:"Этот логин уже занят.",
   e_bad_teacher_code:"Неверный код учителя.",e_bad_recovery:"Неверный логин или код восстановления.",e_too_many_attempts:"Слишком много попыток. Повторите через 5 минут.",
-  e_bad_class_code:"Класс с таким кодом не найден.",e_tutor_unavailable:"Сервис подсказок недоступен — сообщите администратору.",e_no_api_key:"Администратор не ввёл ключ Anthropic.",e_not_found:"Не найдено.",e_network:"Нет связи с сервером."}
+  e_bad_class_code:"Класс с таким кодом не найден.",e_tutor_unavailable:"Сервис подсказок недоступен — сообщите администратору.",e_qwen_not_installed:"Для Qwen не установлен torch — выберите в настройках Claude API.",e_no_api_key:"Администратор не ввёл ключ Anthropic.",e_not_found:"Не найдено.",e_network:"Нет связи с сервером."}
 };
 let LANG = (()=>{try{return localStorage.getItem("lang")||"kk"}catch{return "kk"}})();
 const t = (k, v={}) => (I18N[LANG][k] ?? k).replace(/\{(\w+)\}/g, (_, x) => v[x] ?? "");
