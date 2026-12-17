@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Робот — 3D просмотр 360°</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:linear-gradient(145deg,#eef5fc,#cbd9eb);font-family:Arial,sans-serif;color:#182a48}
+#view{width:100%;height:100%;display:block} .panel{position:fixed;left:18px;top:16px;padding:12px 16px;border-radius:14px;background:#ffffffd9;box-shadow:0 4px 18px #243c5a22;backdrop-filter:blur(8px)}
+.panel b{display:block;font-size:16px;margin-bottom:5px}.panel span{font-size:13px;color:#455b7a}.controls{position:fixed;right:18px;bottom:18px;display:flex;gap:8px}.controls button{border:0;border-radius:12px;padding:11px 15px;background:#172c50;color:white;font-size:14px;cursor:pointer}.controls button:hover{background:#28558b}
+</style>
+</head><body>
+<canvas id="view"></canvas>
+<div class="panel"><b>3D робот — 360°</b><span>Зажмите левую кнопку мыши и двигайте для вращения · Колесо — масштаб · Правая кнопка — перемещение</span></div>
+<div class="controls"><button id="reset">Сбросить вид</button><button id="spin">Автовращение: выкл.</button></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { GLTFLoader } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+const canvas=document.querySelector('#view');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:true}); renderer.setPixelRatio(Math.min(devicePixelRatio,2)); renderer.setSize(innerWidth,innerHeight); renderer.outputColorSpace=THREE.SRGBColorSpace; renderer.toneMapping=THREE.ACESFilmicToneMapping;
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0xeaf2fb);
+const camera=new THREE.PerspectiveCamera(35,innerWidth/innerHeight,.1,100); camera.position.set(7,5,8);
+const controls=new OrbitControls(camera,renderer.domElement); controls.target.set(0,2.45,0); controls.enableDamping=true; controls.dampingFactor=.06; controls.minDistance=3.5; controls.maxDistance=15; controls.autoRotate=false; controls.autoRotateSpeed=1.4;
+scene.add(new THREE.HemisphereLight(0xffffff,0x65758d,2.0));
+const key=new THREE.DirectionalLight(0xffffff,3.0); key.position.set(5,8,6); scene.add(key);
+const rim=new THREE.DirectionalLight(0x55caff,2.2); rim.position.set(-5,4,-5); scene.add(rim);
+const floor=new THREE.Mesh(new THREE.CircleGeometry(5,80),new THREE.MeshStandardMaterial({color:0xdce8f6,roughness:.8})); floor.rotation.x=-Math.PI/2; floor.position.y=-.02; scene.add(floor);
+const ring=new THREE.Mesh(new THREE.TorusGeometry(2.1,.025,12,100),new THREE.MeshBasicMaterial({color:0x35bfff})); ring.rotation.x=Math.PI/2; ring.position.y=.015; scene.add(ring);
+new GLTFLoader().load('./robot_360.glb',g=>{g.scene.rotation.x=-Math.PI/2; /* модель сохранена с осью Z вверх — ставим на ноги */ scene.add(g.scene);},undefined,e=>{console.error(e);alert('Не удалось загрузить robot_360.glb. Убедитесь, что HTML и GLB находятся в одной папке и открыты через локальный веб-сервер.');});
+document.querySelector('#reset').onclick=()=>{camera.position.set(7,5,8);controls.target.set(0,2.45,0);controls.update();};
+document.querySelector('#spin').onclick=e=>{controls.autoRotate=!controls.autoRotate;e.target.textContent='Автовращение: '+(controls.autoRotate?'вкл.':'выкл.');};
+function animate(){requestAnimationFrame(animate);controls.update();renderer.render(scene,camera);} animate();
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+</script></body></html>

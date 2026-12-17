@@ -1,0 +1,6 @@
+# Зависимости Streamlit-версии (Streamlit Cloud берёт этот файл, т.к. он лежит рядом с streamlit_app.py)
+streamlit>=1.40
+fastapi>=0.110
+pydantic>=2.6
+requests>=2.31
+pandas>=2.0

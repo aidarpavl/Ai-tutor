@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 3D-робот для Streamlit: двусторонний компонент без сборки (протокол streamlit:* через postMessage).
+     Python → JS: lang, labels, speak {nonce, items}, celebrate, state.  JS → Python: {type:"transcript", text, id}. -->
+<style>
+html,body{margin:0;height:100%;background:transparent;font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+#stage{position:relative;height:100vh;border-radius:16px;overflow:hidden;border:1px solid #c7d2e4;background:linear-gradient(180deg,#c9d4df 0%,#eef2f6 38%,#dde4eb 62%,#aab8c6 100%)}
+#stage::before{content:"";position:absolute;inset:-20px;background:repeating-linear-gradient(90deg,rgba(255,255,255,.75) 0 70px,rgba(150,168,186,.45) 70px 86px),linear-gradient(180deg,transparent 0 12%,rgba(255,255,255,.6) 12% 15%,transparent 15%);filter:blur(16px);opacity:.75}
+#stage::after{content:"";position:absolute;left:0;right:0;bottom:0;height:22%;background:linear-gradient(180deg,transparent,rgba(120,138,158,.45))}
+#stage canvas{position:relative;z-index:1;display:block;width:100%;height:100%;touch-action:pan-y}
+.btn{border:1px solid #c7d2fe;background:rgba(255,255,255,.9);color:#1e3a8a;padding:7px 11px;border-radius:12px;cursor:pointer;font:inherit;font-weight:700;min-height:38px}
+.btn.on{background:#1e3a8a;color:#fff}.btn.rec{background:#ef4444;color:#fff;border-color:#ef4444;animation:pulse 1s infinite}
+#v360btn{position:absolute;top:10px;right:10px;z-index:3}
+#v360ui{position:absolute;left:10px;right:78px;top:10px;z-index:3;background:rgba(255,255,255,.82);border-radius:14px;padding:8px;backdrop-filter:blur(6px)}
+#v360ui input{width:100%;accent-color:#1e3a8a}#v360ui .row{display:flex;gap:6px}#v360ui .btn{flex:1;padding:5px}
+#tools{position:absolute;right:10px;bottom:10px;z-index:3;display:flex;gap:6px}
+#status{position:absolute;left:10px;bottom:10px;z-index:2;display:flex;gap:6px;flex-wrap:wrap;max-width:calc(100% - 170px)}
+.pill{background:rgba(13,20,48,.82);color:#e8ecff;padding:6px 12px;border-radius:999px;font-size:.85rem}
+.pill .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#93a0c8;margin-right:6px;vertical-align:middle}
+.pill.listen .dot{background:#f87171;animation:pulse 1s infinite}.pill.think .dot{background:#fbbf24;animation:pulse .6s infinite}.pill.speak .dot{background:#34d399;animation:pulse .4s infinite}
+@keyframes pulse{50%{opacity:.3}}.hidden{display:none!important}
+@media (max-width:600px){.pill{font-size:.72rem;padding:4px 9px}#status{max-width:calc(100% - 150px)}.btn{padding:5px 8px;min-height:34px}}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head><body>
+<div id="stage">
+  <button class="btn" id="v360btn">360°</button>
+  <div id="v360ui" class="hidden"><input type="range" id="v360slider" min="0" max="360" value="0">
+    <div class="row"><button class="btn" data-angle="0" data-l="front"></button><button class="btn" data-angle="40" data-l="q34"></button><button class="btn" data-angle="180" data-l="back"></button><button class="btn" data-angle="90" data-l="side"></button></div></div>
+  <div id="status"><span class="pill" id="statePill"><span class="dot"></span><span id="stateText"></span></span><span class="pill hidden" id="voiceNote"></span></div>
+  <div id="tools"><button class="btn" id="micBtn">🎤</button><button class="btn" id="replayBtn">🔊</button><button class="btn" id="stopBtn">⏹</button></div>
+</div>
+<script>
+// ---------------- протокол Streamlit-компонента
+const ST = (type, data={}) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, data), "*");
+const setHeight = () => ST("streamlit:setFrameHeight", {height: innerWidth < 600 ? 400 : 470});
+let ARGS = {lang: "kk", labels: {}}, lastSpeak = null, lastCelebrate = null, transcriptId = 0, state = "idle";
+const L = k => (ARGS.labels || {})[k] || k;
+function setState(s){
+  state = s; const p = document.getElementById("statePill");
+  p.className = "pill " + ({listen: "listen", think: "think", speak: "speak"}[s] || "");
+  document.getElementById("stateText").textContent = L({idle: "ready", listen: "listen", think: "think", speak: "speak"}[s]);
+  if (window.robot) robot.state = s;
+}
+function applyLabels(){
+  document.querySelectorAll("[data-l]").forEach(b => b.textContent = L(b.dataset.l));
+  document.getElementById("micBtn").title = L("mic"); document.getElementById("replayBtn").title = L("replay");
+  setState(state);
+}
+
+// ---------------- губы (общий код с school/static/index.html)
+const VIS = {};
+"аәa".split("").forEach(c => VIS[c] = [0.95, 0.65, 0]);
+"оөo".split("").forEach(c => VIS[c] = [0.7, 0.25, 0.8]);
+"уұүюu".split("").forEach(c => VIS[c] = [0.38, 0.1, 1]);
+"иіыйеэёeiy".split("").forEach(c => VIS[c] = [0.5, 0.95, 0]);
+"я".split("").forEach(c => VIS[c] = [0.85, 0.6, 0]);
+"мбпфвmbpfvw".split("").forEach(c => VIS[c] = [0.02, 0.4, 0.2]);
+class LipSync {
+  start(text, rate){
+    this.text = text; this.t0 = performance.now(); this.unit = 70 / rate; this.times = []; let acc = 0;
+    for (const ch of text.toLowerCase()) {
+      this.times.push(acc);
+      acc += /[.!?]/.test(ch) ? 5 : /[,;:—]/.test(ch) ? 3 : ch === " " ? 0.8 : VIS[ch] && VIS[ch][0] > 0.3 ? 1.15 : 0.85;
+    }
+    this.times.push(acc); this.active = true; this.offset = 0;
+  }
+  boundary(charIndex){ if (!this.active) return; this.offset = (performance.now() - this.t0) - this.times[Math.min(charIndex, this.times.length - 1)] * this.unit; }
+  stop(){ this.active = false; }
+  sample(){
+    if (!this.active) return [0, 0.4, 0];
+    const u = (performance.now() - this.t0 - this.offset) / this.unit;
+    let i = 0; while (i < this.times.length - 2 && this.times[i + 1] <= u) i++;
+    const ch = (this.text[i] || " ").toLowerCase();
+    if (u > this.times[this.times.length - 1]) return [0.08, 0.4, 0];
+    if (/[\s.,!?;:—]/.test(ch)) return [0.04, 0.4, 0];
+    const v = VIS[ch] || [0.22, 0.45, 0.1];
+    return [v[0] * (0.85 + 0.15 * Math.sin(u * 9)), v[1], v[2]];
+  }
+}
+const lips = new LipSync();
+
+// ---------------- голос
+const speech = {
+  queue: [], voices: [], playing: false, items: [],
+  load(){ this.voices = window.speechSynthesis ? speechSynthesis.getVoices() : []; },
+  voice(){
+    const lang = ARGS.lang === "kk" ? "kk" : "ru", note = document.getElementById("voiceNote");
+    let v = this.voices.find(v => v.lang.toLowerCase().startsWith(lang));
+    if (!v && lang === "kk") { v = this.voices.find(v => v.lang.toLowerCase().startsWith("ru")); note.textContent = L("noVoiceKk"); note.classList.remove("hidden"); }
+    else note.classList.add("hidden");
+    return v;
+  },
+  say(items){ this.stop(); this.items = items.slice(); this.queue = items.slice(); this.playing = true; this.next(); },
+  next(){
+    const text = this.queue.shift();
+    if (!text || !this.playing) { this.playing = false; lips.stop(); setState("idle"); return; }
+    setState("speak");
+    if (!window.speechSynthesis) { lips.start(text, 1); setTimeout(() => this.next(), lips.times.at(-1) * lips.unit + 300); return; }
+    const u = new SpeechSynthesisUtterance(text), v = this.voice();
+    if (v) { u.voice = v; u.lang = v.lang; } else u.lang = ARGS.lang === "kk" ? "kk-KZ" : "ru-RU";
+    u.rate = 1; u.pitch = 1.05;
+    u.onstart = () => lips.start(text, 1);
+    u.onboundary = e => lips.boundary(e.charIndex);
+    u.onend = () => { lips.stop(); setTimeout(() => this.next(), 180); };
+    u.onerror = () => { lips.stop(); this.next(); };
+    speechSynthesis.speak(u);
+  },
+  stop(){ this.queue = []; this.playing = false; lips.stop(); if (window.speechSynthesis) speechSynthesis.cancel(); if (state === "speak") setState("idle"); }
+};
+if (window.speechSynthesis) { speech.load(); speechSynthesis.onvoiceschanged = () => speech.load(); }
+document.getElementById("replayBtn").onclick = () => { if (speech.items.length) speech.say(speech.items); };
+document.getElementById("stopBtn").onclick = () => speech.stop();
+
+// ---------------- микрофон → текст уходит в Python
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition; let rec = null;
+document.getElementById("micBtn").onclick = () => {
+  const btn = document.getElementById("micBtn");
+  if (!SR) { alert(L("noMic")); return; }
+  if (rec) { rec.stop(); return; }
+  speech.stop(); rec = new SR(); rec.lang = ARGS.lang === "kk" ? "kk-KZ" : "ru-RU"; rec.interimResults = false; let text = "";
+  rec.onresult = e => { text = Array.from(e.results).map(r => r[0].transcript).join(" "); };
+  rec.onend = () => { btn.classList.remove("rec"); rec = null; setState("idle");
+    if (text.trim()) ST("streamlit:setComponentValue", {value: {type: "transcript", text: text.trim(), id: Date.now()}, dataType: "json"}); };
+  btn.classList.add("rec"); setState("listen"); rec.start();
+};
+
+// ---------------- аргументы из Python
+window.addEventListener("message", e => {
+  if (!e.data || e.data.type !== "streamlit:render") return;
+  ARGS = e.data.args || ARGS; applyLabels(); setHeight();
+  const sp = ARGS.speak;
+  // при первой отрисовке старое не озвучиваем; дальше — каждую новую подсказку (новый nonce)
+  if (lastSpeak === null) lastSpeak = (sp && sp.nonce) || "none";
+  else if (sp && sp.nonce && sp.nonce !== lastSpeak) { lastSpeak = sp.nonce; speech.say(sp.items || []); }
+  if (lastCelebrate === null) lastCelebrate = ARGS.celebrate || "none";
+  else if (ARGS.celebrate && ARGS.celebrate !== lastCelebrate) { lastCelebrate = ARGS.celebrate; if (window.robot) robot.celebrate(); }
+  if (ARGS.state === "think") setState("think"); else if (state === "think") setState("idle");
+});
+ST("streamlit:componentReady", {apiVersion: 1}); setHeight(); addEventListener("resize", setHeight);
+</script>
+<script type="module">
+// ============================================================ 3D-АНДРОИД (Three.js)
+// Белый глянцевый андроид с человеческим лицом: тёмная механическая шея,
+// сегментированные плечи, светящаяся панель на груди, пальцы с суставами.
+import * as THREE from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+const stage = document.getElementById("stage");
+const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+stage.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.03).texture;
+const camera = new THREE.PerspectiveCamera(28, 1, 0.05, 30);
+const LOOK = new THREE.Vector3(0, 1.38, 0);
+
+// мягкий офисный свет
+scene.add(new THREE.HemisphereLight(0xffffff, 0x6f7f92, 0.55));
+const key = new THREE.DirectionalLight(0xfffaf2, 2.8); key.position.set(-2.0, 2.2, 1.6); scene.add(key);
+const fill = new THREE.DirectionalLight(0xcfe3ff, 0.55); fill.position.set(2.2, 1.0, 1.8); scene.add(fill);
+const rim = new THREE.DirectionalLight(0xbfe6ff, 2.2); rim.position.set(1.5, 2.5, -2.5); scene.add(rim);
+
+// ---------------- материалы
+function panelTexture(){   // белая маска лица, тёмный обруч через макушку, тёмные бока (UV-развёртка сферы: лицо в u = 0.25)
+  const W = 1024, H = 512, c = document.createElement("canvas"); c.width = W; c.height = H; const g = c.getContext("2d");
+  g.fillStyle = "#eceef1"; g.fillRect(0, 0, W, H);
+  const dark = "#3b4049";
+  g.fillStyle = dark;
+  [0, 0.5, 1].forEach(u => g.fillRect(u * W - 34, 0, 68, 150));                       // обруч через макушку (от уха до уха)
+  [0, 0.5, 1].forEach(u => g.fillRect(u * W - 70, 150, 140, 330));                    // тёмные бока вокруг ушей
+  g.strokeStyle = "rgba(60,66,80,.7)"; g.lineWidth = 3;                                // шов купола над лбом
+  g.beginPath(); for (let x = 0; x <= W; x += 8) { const a = x / W * Math.PI * 2; const front = Math.max(0, Math.cos(a - Math.PI * 0.5)); g.lineTo(x, 120 - front * 45); } g.stroke();
+  g.lineWidth = 2; g.strokeStyle = "rgba(60,66,80,.55)";                               // край лицевой маски
+  [[0.085, 1], [0.415, -1]].forEach(([u0, s]) => { const x0 = u0 * W; g.beginPath(); g.moveTo(x0, 120); g.bezierCurveTo(x0 - s * 4, 230, x0 + s * 8, 330, x0 + s * 60, 455); g.stroke(); });
+  return new THREE.CanvasTexture(c);
+}
+const headTex = panelTexture(); headTex.colorSpace = THREE.SRGBColorSpace;
+const skinHead = new THREE.MeshPhysicalMaterial({map: headTex, color: 0xffffff, roughness: 0.38, metalness: 0.02, clearcoat: 0.55, clearcoatRoughness: 0.3, sheen: 0.3, sheenColor: 0xffffff});
+const shell = new THREE.MeshPhysicalMaterial({color: 0xf0f2f5, roughness: 0.22, metalness: 0.02, clearcoat: 1, clearcoatRoughness: 0.12});
+const gray  = new THREE.MeshStandardMaterial({color: 0x9aa1ab, roughness: 0.35, metalness: 0.65});
+const dark  = new THREE.MeshStandardMaterial({color: 0x23262d, roughness: 0.5, metalness: 0.55});
+const black = new THREE.MeshStandardMaterial({color: 0x111317, roughness: 0.6, metalness: 0.3});
+const glow  = new THREE.MeshStandardMaterial({color: 0x9ff3ff, emissive: 0x5fe3ff, emissiveIntensity: 2.4});
+const lipM  = new THREE.MeshPhysicalMaterial({color: 0xc4bab8, roughness: 0.45, clearcoat: 0.3});
+const mouthM= new THREE.MeshBasicMaterial({color: 0x2b2326});
+const sclera= new THREE.MeshPhysicalMaterial({color: 0x1d222b, roughness: 0.15, clearcoat: 1});
+const pupilM= new THREE.MeshBasicMaterial({color: 0x07090c});
+const M = (g, m, x=0, y=0, z=0) => { const o = new THREE.Mesh(g, m); o.position.set(x, y, z); return o; };
+const gauss = (d, s) => Math.exp(-(d * d) / (2 * s * s));
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+const robot = new THREE.Group(); scene.add(robot);
+
+// ---------------- ГОЛОВА: сфера, вылепленная в человеческое лицо
+const R = 0.122;
+function sculpt(n){                      // n — единичный вектор направления; возвращает точку поверхности
+  const {x, y, z} = n, ax = Math.abs(x); let r = 1;
+  const front = smooth(0.1, 0.6, z);
+  r -= 0.12 * gauss(Math.hypot((ax - 0.33) / 1.3, y - 0.12), 0.11) * front;          // глубокие глазницы
+  r += 0.05 * gauss(y - 0.29, 0.06) * smooth(0.65, 0.15, ax) * front;                // надбровные дуги
+  r += 0.03 * gauss(Math.hypot(x, y - 0.22), 0.08) * front;                          // переносица
+  r += 0.07 * gauss(Math.hypot(ax - 0.5, y + 0.08), 0.13) * front;                   // высокие скулы
+  r -= 0.07 * gauss(Math.hypot(ax - 0.45, y + 0.4), 0.13) * front;
+  r += 0.05 * gauss(Math.hypot(ax - 0.42, y + 0.72), 0.14);                          // углы челюсти                  // впадины щёк
+  r += 0.06 * gauss(Math.hypot(x * 1.3, y + 0.47), 0.2) * front;                     // рот
+  r += 0.08 * gauss(Math.hypot(x * 0.9, y + 0.82), 0.16) * front;                    // широкий подбородок
+  // нос — часть поверхности: спинка растёт ко кончику, крылья и ноздри
+  const ridge = 0.11 * smooth(0.14, -0.2, y) * smooth(-0.33, -0.21, y);
+  r += ridge * gauss(x, 0.045 + 0.03 * smooth(0.0, -0.22, y)) * front;
+  r += 0.035 * gauss(Math.hypot(x, y + 0.2), 0.06) * front;                          // кончик
+  r += 0.03 * gauss(Math.hypot(ax - 0.09, y + 0.235), 0.045) * front;                // крылья
+  r -= 0.02 * gauss(Math.hypot(ax - 0.045, y + 0.285), 0.025) * front;               // ноздри
+  r -= 0.012 * gauss(Math.hypot(x / 0.6, y + 0.37), 0.03) * front;                   // желобок над губой
+  r -= 0.04 * gauss(Math.hypot(ax - 0.8, y - 0.2), 0.15);                            // виски
+  let px = x * r * 0.8, py = y * r * 1.06, pz = z * r * 0.98;
+  const t = Math.max(0, -y);
+  px *= 1 - 0.2 * smooth(0.55, 1.0, t);                                             // квадратная челюсть
+  pz *= 1 - 0.12 * smooth(0.3, 1.0, t) * (1 - front);
+  if (z < 0 && y > -0.3) pz *= 1.08;
+  if (y > 0) py *= 1 - 0.07 * y;                                                     // макушка ниже                                                 // затылок
+  return new THREE.Vector3(px * R, py * R, pz * R);
+}
+function headGeometry(){
+  const g = new THREE.SphereGeometry(1, 256, 192); const p = g.attributes.position, v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).normalize(); const s = sculpt(v); p.setXYZ(i, s.x, s.y, s.z); }
+  g.computeVertexNormals(); return g;
+}
+const at = (x, y, z) => sculpt(new THREE.Vector3(x, y, z).normalize());
+
+const neckPivot = new THREE.Group(); neckPivot.position.set(0, 1.47, 0); robot.add(neckPivot);
+const head = new THREE.Group(); head.position.set(0, 0.12, 0.005); neckPivot.add(head);
+const skull = new THREE.Mesh(headGeometry(), skinHead); skull.rotation.y = Math.PI / 2 * 0 ; head.add(skull);
+
+// нос вылеплен прямо в поверхности головы (см. sculpt)
+
+// глаза: белок, радужка, зрачок, веки
+const eyes = [], lids = [];
+[-1, 1].forEach(s => {
+  const p = at(s * 0.33, 0.12, 0.93);
+  const g = new THREE.Group(); g.position.set(p.x, p.y, p.z - 0.0125); head.add(g);
+  g.add(M(new THREE.SphereGeometry(0.016, 32, 24), sclera));
+  const aim = new THREE.Group(); g.add(aim);
+  const iris = M(new THREE.RingGeometry(0.0042, 0.0078, 40), new THREE.MeshStandardMaterial({color: 0x1ec8ff, emissive: 0x12b8ff, emissiveIntensity: 1.8}), 0, 0, 0.0159); aim.add(iris);
+  aim.add(M(new THREE.RingGeometry(0.0078, 0.0088, 40), new THREE.MeshBasicMaterial({color: 0x0d5b70}), 0, 0, 0.0158));
+  aim.add(M(new THREE.CircleGeometry(0.0042, 24), pupilM, 0, 0, 0.0159));
+  aim.add(M(new THREE.CircleGeometry(0.0014, 16), new THREE.MeshBasicMaterial({color: 0xbff8ff}), 0, 0, 0.0162));
+  const lid = M(new THREE.SphereGeometry(0.0188, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2), skinHead); g.add(lid);
+  const low = M(new THREE.SphereGeometry(0.0184, 32, 16, 0, Math.PI * 2, Math.PI * 0.6, Math.PI * 0.4), skinHead); low.rotation.x = -0.35; low.visible = false; g.add(low);
+  const brow = M(new THREE.CapsuleGeometry(0.0035, 0.03, 4, 10), skinHead, s * 0.002, 0.026, 0.01); brow.rotation.z = Math.PI / 2 - s * 0.12; g.add(brow);
+  brow.visible = false; eyes.push({aim, iris, brow, s}); lids.push(lid);
+});
+
+// рот: полость + губы + подвижная нижняя челюсть
+const mp = at(0, -0.5, 0.86);
+const mouth = new THREE.Group(); mouth.position.set(mp.x, mp.y, mp.z + 0.002); head.add(mouth);
+const cavity = M(new THREE.CircleGeometry(1, 40), mouthM, 0, -0.002, -0.001); mouth.add(cavity);
+const upperLip = M(new THREE.CapsuleGeometry(0.0028, 0.032, 6, 16), lipM, 0, 0.003, 0.0015); upperLip.scale.z = 0.5; upperLip.rotation.z = Math.PI / 2; mouth.add(upperLip);
+const lowerLip = M(new THREE.CapsuleGeometry(0.0038, 0.027, 6, 16), lipM, 0, -0.004, 0.001); lowerLip.scale.z = 0.55; lowerLip.rotation.z = Math.PI / 2; mouth.add(lowerLip);
+
+// уши: тёмный механический модуль с серым диском и датчиком
+[-1, 1].forEach(s => {
+  const p = at(s, 0.02, -0.05);
+  const plate = M(new THREE.SphereGeometry(0.034, 24, 16), black, p.x - s * 0.006, p.y - 0.012, p.z - 0.004); plate.scale.set(0.5, 1.25, 0.9); head.add(plate);
+  const ear = M(new THREE.CylinderGeometry(0.024, 0.026, 0.016, 32), dark, p.x + s * 0.002, p.y, p.z); ear.rotation.z = Math.PI / 2; head.add(ear);
+  const disc = M(new THREE.CylinderGeometry(0.016, 0.016, 0.004, 32), gray, p.x + s * 0.011, p.y, p.z); disc.rotation.z = Math.PI / 2; head.add(disc);
+  const ring = M(new THREE.TorusGeometry(0.019, 0.0022, 10, 40), glow, p.x + s * 0.012, p.y, p.z); ring.rotation.y = Math.PI / 2; head.add(ring);
+  const led = M(new THREE.SphereGeometry(0.0028, 12, 8), glow.clone(), p.x + s * 0.0135, p.y, p.z); head.add(led); ear.userData.led = led;
+});
+// тёмный обруч через макушку с голубыми огнями (как на концепте)
+const band = M(new THREE.TorusGeometry(0.118, 0.0075, 12, 64, Math.PI), dark, 0, 0.012, -0.012);
+band.scale.set(0.86, 1.13, 1); head.add(band);
+const band2 = M(new THREE.TorusGeometry(0.118, 0.0032, 8, 64, Math.PI), gray, 0, 0.012, -0.002); band2.scale.set(0.87, 1.14, 1); head.add(band2);
+[-1, 1].forEach(s => { const p = at(s * 0.62, 0.62, 0.35);
+  head.add(M(new THREE.SphereGeometry(0.0045, 12, 8), glow, p.x + s * 0.004, p.y, p.z)); });
+// датчики на лбу и висках
+const sensors = [];
+[[0, 0.62, 0.78], [-0.55, 0.45, 0.7], [0.55, 0.45, 0.7]].forEach(([x, y, z]) => {
+  const p = at(x, y, z); const d = M(new THREE.SphereGeometry(0.0022, 10, 8), glow.clone(), p.x, p.y, p.z); head.add(d); sensors.push(d);
+});
+
+// ---------------- ШЕЯ: тёмный механизм с «сухожилиями»
+const neck = new THREE.Group(); neckPivot.add(neck);
+neck.add(M(new THREE.CylinderGeometry(0.03, 0.036, 0.13, 24), black, 0, 0.02, 0));
+for (let i = 0; i < 8; i++) { const a = i / 8 * Math.PI * 2;
+  const c = M(new THREE.CylinderGeometry(0.0055, 0.0065, 0.13, 10), i % 2 ? dark : black, Math.cos(a) * 0.033, 0.02, Math.sin(a) * 0.03); c.rotation.z = Math.cos(a) * 0.08; neck.add(c); }
+[-1, 1].forEach(s => {
+  const rod = M(new THREE.CylinderGeometry(0.0045, 0.0045, 0.12, 10), gray, s * 0.036, 0.01, 0.022); rod.rotation.z = -s * 0.12; neck.add(rod);
+  neck.add(M(new THREE.CylinderGeometry(0.007, 0.007, 0.02, 10), black, s * 0.04, -0.035, 0.022));
+  const cable = M(new THREE.CylinderGeometry(0.0028, 0.0028, 0.12, 8), glow, s * 0.014, 0.0, 0.03); neck.add(cable); });
+[-0.025, 0.015, 0.055].forEach(y => { const r = M(new THREE.TorusGeometry(0.038, 0.004, 8, 32), gray, 0, y, 0); r.rotation.x = Math.PI / 2; neck.add(r); });
+
+// ---------------- КОРПУС: бронепластина с открытым воротником
+const torso = new THREE.Group(); robot.add(torso);
+const chest = M(new RoundedBoxGeometry(0.38, 0.33, 0.17, 6, 0.06), shell, 0, 1.17, 0); torso.add(chest);
+const collar = M(new THREE.CylinderGeometry(0.075, 0.1, 0.07, 32), black, 0, 1.36, 0.0); torso.add(collar);
+const neckGlow = M(new THREE.CylinderGeometry(0.06, 0.07, 0.02, 32), new THREE.MeshStandardMaterial({color: 0x2bb8ff, emissive: 0x1aa7ff, emissiveIntensity: 2.2}), 0, 1.38, 0); torso.add(neckGlow);
+for (let i = -2; i <= 2; i++) torso.add(M(new THREE.BoxGeometry(0.01, 0.04, 0.02), gray, i * 0.022, 1.33, 0.075));
+// пластины-ключицы
+[-1, 1].forEach(s => { const pl = M(new RoundedBoxGeometry(0.14, 0.05, 0.09, 4, 0.02), shell, s * 0.1, 1.335, 0.02); pl.rotation.z = -s * 0.2; torso.add(pl); });
+// круглые кнопки и оранжевые светодиоды
+const orange = new THREE.MeshStandardMaterial({color: 0xff6a00, emissive: 0xff4500, emissiveIntensity: 1.3});
+const leds = [];
+[-1, 1].forEach(s => {
+  const b = M(new THREE.CylinderGeometry(0.011, 0.011, 0.008, 28), gray, s * 0.07, 1.27, 0.086); b.rotation.x = Math.PI / 2; torso.add(b);
+  const bi = M(new THREE.CylinderGeometry(0.006, 0.006, 0.009, 20), dark, s * 0.07, 1.27, 0.087); bi.rotation.x = Math.PI / 2; torso.add(bi);
+  const led = M(new RoundedBoxGeometry(0.045, 0.009, 0.006, 2, 0.003), orange.clone(), s * 0.125, 1.3, 0.083); led.rotation.z = s * 0.12; torso.add(led); leds.push(led);
+});
+// сотовые панели с подсветкой
+const hexTex = (() => { const c = document.createElement("canvas"); c.width = 128; c.height = 128; const g = c.getContext("2d");
+  g.fillStyle = "#15181d"; g.fillRect(0, 0, 128, 128); g.strokeStyle = "#3a414c"; g.lineWidth = 2;
+  const r = 7; for (let y = 0; y < 140; y += r * 1.5) for (let x = 0; x < 140; x += r * Math.sqrt(3)) {
+    const ox = x + ((y / (r * 1.5)) % 2 ? r * Math.sqrt(3) / 2 : 0); g.beginPath();
+    for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k + Math.PI / 6; g.lineTo(ox + r * Math.cos(a), y + r * Math.sin(a)); } g.closePath(); g.stroke(); }
+  return new THREE.CanvasTexture(c); })();
+[-1, 1].forEach(s => {
+  const p = M(new THREE.CylinderGeometry(0.058, 0.058, 0.03, 40), new THREE.MeshStandardMaterial({map: hexTex, color: 0x6c737d, roughness: 0.7, metalness: 0.2}), s * 0.092, 1.14, 0.074);
+  p.rotation.x = Math.PI / 2; p.scale.set(1.05, 1, 0.78); torso.add(p);
+  const rim = M(new THREE.TorusGeometry(0.058, 0.006, 10, 48), gray, s * 0.092, 1.14, 0.09); rim.scale.set(1.05, 0.78, 1); torso.add(rim);
+  torso.add(M(new THREE.SphereGeometry(0.0045, 12, 8), glow, s * 0.07, 1.165, 0.092));
+  const og = M(new THREE.SphereGeometry(0.009, 16, 12), orange.clone(), s * 0.105, 1.115, 0.09); torso.add(og); leds.push(og);
+});
+// голубые кабели на поясе
+for (let i = -3; i <= 3; i++) { const c = M(new THREE.CylinderGeometry(0.0035, 0.0035, 0.1, 8), i % 2 ? glow : black, i * 0.03, 0.975, 0.128); torso.add(c); }
+const chestLight = {material: orange};  // совместимость
+// живот и талия
+[1.02, 0.975, 0.93].forEach((y, i) => torso.add(M(new THREE.CylinderGeometry(0.135 - i * 0.008, 0.14 - i * 0.008, 0.035, 40), i % 2 ? gray : dark, 0, y, 0)));
+const abs = M(new THREE.SphereGeometry(0.15, 48, 32), shell, 0, 0.86, 0); abs.scale.set(1, 0.6, 0.62); torso.add(abs);
+
+// ---------------- ТАЗ И НОГИ
+const pelvis = M(new RoundedBoxGeometry(0.27, 0.13, 0.17, 5, 0.05), shell, 0, 0.79, 0); torso.add(pelvis);
+torso.add(M(new RoundedBoxGeometry(0.08, 0.1, 0.03, 3, 0.012), dark, 0, 0.77, 0.085));
+function makeLeg(s){
+  const hip = new THREE.Group(); hip.position.set(s * 0.085, 0.74, 0); robot.add(hip);
+  hip.add(M(new THREE.SphereGeometry(0.06, 24, 16), dark));
+  const thigh = M(new THREE.CylinderGeometry(0.068, 0.055, 0.3, 32), shell, 0, -0.17, 0); hip.add(thigh);
+  hip.add(M(new THREE.BoxGeometry(0.02, 0.2, 0.06), black, s * 0.06, -0.17, 0));
+  const knee = new THREE.Group(); knee.position.y = -0.34; hip.add(knee);
+  knee.add(M(new THREE.SphereGeometry(0.05, 24, 16), dark));
+  const kr = M(new THREE.TorusGeometry(0.036, 0.004, 8, 32), glow, 0, 0, 0.045); knee.add(kr);
+  knee.add(M(new THREE.CylinderGeometry(0.055, 0.045, 0.3, 32), shell, 0, -0.17, 0));
+  knee.add(M(new RoundedBoxGeometry(0.04, 0.16, 0.02, 3, 0.008), dark, 0, -0.16, 0.05));
+  const foot = M(new RoundedBoxGeometry(0.09, 0.05, 0.17, 4, 0.02), shell, 0, -0.355, 0.03); knee.add(foot);
+  knee.add(M(new THREE.CylinderGeometry(0.035, 0.035, 0.03, 20), black, 0, -0.33, 0));
+  return hip;
+}
+const legs = [makeLeg(-1), makeLeg(1)];
+const platform = new THREE.Group(); scene.add(platform); platform.visible = false;
+platform.add(M(new THREE.CylinderGeometry(0.5, 0.52, 0.05, 64), new THREE.MeshPhysicalMaterial({color: 0xe6ebf1, roughness: 0.2, clearcoat: 1}), 0, 0.0, 0));
+const pRing = M(new THREE.TorusGeometry(0.44, 0.008, 12, 96), glow, 0, 0.027, 0); pRing.rotation.x = Math.PI / 2; platform.add(pRing);
+const pRing2 = M(new THREE.TorusGeometry(0.3, 0.004, 12, 96), glow, 0, 0.027, 0); pRing2.rotation.x = Math.PI / 2; platform.add(pRing2);
+robot.position.y = 0;
+
+// ---------------- РУКИ: плечо → локоть → запястье → пальцы с суставами
+function finger(len, r){
+  const root = new THREE.Group(); let parent = root; const segs = [];
+  len.forEach((L, i) => {
+    const seg = new THREE.Group(); parent.add(seg); segs.push(seg);
+    seg.add(M(new THREE.SphereGeometry(r * 1.08, 12, 10), black));
+    seg.add(M(new THREE.CapsuleGeometry(r, L - 2 * r, 4, 10), shell, 0, -L / 2, 0));
+    const nxt = new THREE.Group(); nxt.position.y = -L; seg.add(nxt); parent = nxt;
+  });
+  return {root, segs};
+}
+function makeArm(s){
+  const shoulder = new THREE.Group(); shoulder.position.set(s * 0.235, 1.315, 0); shoulder.rotation.order = "ZXY"; robot.add(shoulder);
+  const cap = M(new THREE.SphereGeometry(0.066, 40, 28), shell, 0, 0.005, 0); cap.scale.set(1.05, 0.95, 1); shoulder.add(cap);
+  const band = M(new THREE.TorusGeometry(0.052, 0.006, 10, 40), glow, 0, -0.075, 0); band.rotation.x = Math.PI / 2; shoulder.add(band);
+  shoulder.add(M(new RoundedBoxGeometry(0.03, 0.06, 0.05, 3, 0.008), dark, s * 0.07, -0.02, 0));
+  shoulder.add(M(new THREE.CylinderGeometry(0.048, 0.042, 0.2, 32), shell, 0, -0.14, 0));
+  shoulder.add(M(new THREE.CylinderGeometry(0.044, 0.044, 0.03, 32), gray, 0, -0.08, 0));
+  const elbow = new THREE.Group(); elbow.position.set(0, -0.255, 0); shoulder.add(elbow);
+  elbow.add(M(new THREE.SphereGeometry(0.042, 24, 16), dark));
+  elbow.add(M(new THREE.CylinderGeometry(0.036, 0.045, 0.2, 32), shell, 0, -0.12, 0));
+  elbow.add(M(new THREE.BoxGeometry(0.012, 0.12, 0.05), gray, s * 0.038, -0.12, 0));
+  const wrist = new THREE.Group(); wrist.position.set(0, -0.235, 0); wrist.rotation.order = "YXZ"; elbow.add(wrist);
+  wrist.add(M(new THREE.CylinderGeometry(0.028, 0.03, 0.025, 24), black, 0, 0.005, 0));
+  const palm = M(new RoundedBoxGeometry(0.07, 0.075, 0.026, 3, 0.01), shell, 0, -0.045, 0); wrist.add(palm);
+  const knuckle = M(new THREE.CylinderGeometry(0.008, 0.008, 0.06, 10), black, 0, -0.045, -0.014); knuckle.rotation.z = Math.PI / 2; wrist.add(knuckle);
+  const fingers = [];
+  [-0.024, -0.008, 0.008, 0.024].forEach((x, i) => {
+    const f = finger([0.03, 0.022, 0.018].map(v => v * (i === 0 || i === 3 ? 0.88 : 1)), 0.0068);
+    f.root.position.set(x, -0.085, 0); wrist.add(f.root); fingers.push(f);
+  });
+  const th = finger([0.026, 0.02], 0.0072); th.root.position.set(-s * 0.036, -0.03, 0.008); th.root.rotation.z = s * 0.9; wrist.add(th.root);
+  return {shoulder, elbow, wrist, fingers, thumb: th, s};
+}
+const arms = [makeArm(-1), makeArm(1)];
+
+// ---------------- ПОЗЫ
+// sx — рука вперёд/вверх, sz — в сторону, sy — поворот, ex — сгиб локтя, wy — разворот кисти, wx — сгиб кисти,
+// curl — сгиб [указательный, средний, безымянный, мизинец], th — большой палец
+const P = {
+  rest:    {sx: -0.3, sz: 0.12, sy: 0,    ex: -1.35, wy: 0,    wx: 0.1,  curl: [0.5, 0.55, 0.6, 0.65], th: 0.4},
+  palmUp:  {sx: -0.45, sz: -0.1, sy: -0.45, ex: -1.95, wy: 1.57, wx: -0.35, curl: [0.25, 0.3, 0.35, 0.4], th: 0.1},
+  point:   {sx: -0.7,  sz: 0.05, sy: 0.45, ex: -2.3,  wy: 0,    wx: -0.1, curl: [0, 1.45, 1.5, 1.5], th: 1.1},
+  ear:     {sx: -0.3,  sz: 0.05, sy: 0,    ex: -1.3,  wy: 0.3,  wx: 0.2,  curl: [0.3, 0.35, 0.4, 0.45], th: 0.3},
+  hang:    {sx: -0.05, sz: -0.06, sy: 0,  ex: -0.25, wy: 0.6,  wx: 0,    curl: [0.35, 0.4, 0.45, 0.5], th: 0.3},
+  up:      {sx: -2.7,  sz: 0.25, sy: 0,    ex: -0.35, wy: 0,    wx: 0,    curl: [0.1, 0.1, 0.1, 0.1], th: 0.1},
+};
+function applyPose(arm, p, k){
+  const s = arm.s, L = THREE.MathUtils.lerp;
+  arm.shoulder.rotation.x = L(arm.shoulder.rotation.x, p.sx, k);
+  arm.shoulder.rotation.z = L(arm.shoulder.rotation.z, -s * p.sz, k);   // sz>0 — к центру
+  arm.shoulder.rotation.y = L(arm.shoulder.rotation.y, -s * p.sy, k);
+  arm.elbow.rotation.x = L(arm.elbow.rotation.x, p.ex, k);
+  arm.wrist.rotation.y = L(arm.wrist.rotation.y, -s * p.wy, k);
+  arm.wrist.rotation.x = L(arm.wrist.rotation.x, p.wx, k);
+  arm.fingers.forEach((f, i) => f.segs.forEach((seg, j) => seg.rotation.x = L(seg.rotation.x, -p.curl[i] * (j === 0 ? 0.8 : 1.1), k)));
+  arm.thumb.segs.forEach(seg => seg.rotation.x = L(seg.rotation.x, -p.th, k));
+}
+
+// ---------------- СВОЯ МОДЕЛЬ: school/static/robot.glb (если файл есть — заменяет встроенного робота)
+// Губы: морф-цели jawOpen / mouthOpen / viseme_aa / viseme_O / viseme_U / mouthFunnel (ARKit, Ready Player Me и др.).
+// Голова: кость с именем Head / head / Neck.
+const custom = {root: null, morphs: [], head: null, mixer: null, rig: null};
+
+// Модель из отдельных именованных деталей (head, mouth, chin, upper_arm_L, elbow_L, finger_L_0 …), без скелета:
+// группируем детали вокруг шарниров и анимируем сами. Координаты модели: Z — вверх, лицо смотрит в −Y.
+function rigParts(world){
+  const byName = {}; world.traverse(o => { if (o.isMesh) byName[o.name] = o; });
+  if (!byName.head || !byName.mouth || !byName.upper_arm_L) return null;
+  const center = (names) => { const b = new THREE.Box3(); names.forEach(n => byName[n] && b.expandByObject(byName[n])); return b.getCenter(new THREE.Vector3()); };
+  const top = n => new THREE.Box3().setFromObject(byName[n]).max.z;
+  function pivot(parent, at, names){            // группа-шарнир в точке at (координаты модели)
+    parent.updateMatrixWorld(true);
+    const g = new THREE.Group(); g.position.copy(parent.worldToLocal(at.clone())); parent.add(g); g.updateMatrixWorld(true);
+    names.forEach(n => { const m = byName[n]; if (m) g.attach(m); });
+    return g;
+  }
+  const like = re => Object.keys(byName).filter(n => re.test(n));
+  // голова: шарнир у основания шеи
+  const headNames = like(/^(head|face_plate|forehead_panel|eye_|iris_|pupil_|ear_|nose_|mouth|chin|temple_light)/);
+  const neckTop = new THREE.Vector3(0, 0, top("neck_column") - 0.08);
+  const head = pivot(world, neckTop, headNames);
+  const mouthG = pivot(head, center(["mouth"]), ["mouth"]);
+  const chinG = pivot(head, center(["chin"]), ["chin"]);
+  const eyes = ["L", "R"].map(s => pivot(head, center(["eye_" + s]), ["eye_" + s, "iris_" + s, "pupil_" + s]));
+  const glowing = [];
+  // руки: плечо → локоть → запястье → пальцы
+  const arms = ["L", "R"].map(s => {
+    const sh = pivot(world, center(["shoulder_joint_" + s]), [...like(new RegExp(`^(upper_arm|elbow|forearm|forearm_panel|wrist|palm|finger|thumb)_?${s}`)), ...like(new RegExp(`^(upper_arm|forearm)_${s}_`)), ...like(new RegExp(`^(finger|thumb)_${s}`))]);
+    const el = pivot(sh, center(["elbow_" + s]), like(new RegExp(`^(forearm|forearm_panel|wrist|palm|finger|thumb)_${s}`)));
+    const wr = pivot(el, center(["wrist_" + s]), like(new RegExp(`^(palm|finger|thumb)_${s}`)));
+    const fingers = [0, 1, 2, 3].map(i => { const ns = like(new RegExp(`^finger_${s}_${i}`)); const c = center(ns); c.z = Math.max(...ns.map(top)); return pivot(wr, c, ns); });
+    return {sh, el, wr, fingers, side: s === "L" ? -1 : 1};
+  });
+  // светящиеся детали
+  world.traverse(o => { if (o.isMesh && /light|blue|iris|spine/.test(o.name)) {
+    o.material = o.material.clone(); o.material.emissive = o.material.color.clone(); o.material.emissiveIntensity = /iris/.test(o.name) ? 2 : 1.4; glowing.push(o); } });
+  return {head, mouthG, chinG, eyes, arms, glowing, irises: glowing.filter(o => /iris/.test(o.name)), chinZ: chinG.position.z};
+}
+fetch("./robot.glb", {method: "HEAD"}).then(r => {
+  if (!r.ok) return;
+  new GLTFLoader().load("./robot.glb", gltf => {
+    const inner = gltf.scene; inner.updateMatrixWorld(true);
+    custom.rig = rigParts(inner);
+    const zUp = !!custom.rig || /trimesh/i.test(gltf.asset && gltf.asset.generator || "");
+    const root = new THREE.Group(); root.add(inner);
+    if (zUp) inner.rotation.x = -Math.PI / 2;                       // модель «Z вверх» → ставим на ноги
+    const box = new THREE.Box3().setFromObject(root), size = box.getSize(new THREE.Vector3());
+    const k = 1.75 / Math.max(size.y, 1e-6);                          // приводим рост к ~1.75 м
+    root.scale.setScalar(k); box.setFromObject(root);
+    root.position.x -= (box.min.x + box.max.x) / 2; root.position.z -= (box.min.z + box.max.z) / 2; root.position.y -= box.min.y;
+    root.traverse(o => {
+      if (o.isMesh && o.morphTargetDictionary) {
+        for (const [name, idx] of Object.entries(o.morphTargetDictionary)) {
+          const n = name.toLowerCase();
+          const kind = /jawopen|mouthopen|viseme_aa|^aa$|mouth_open/.test(n) ? "open" : /viseme_o|viseme_u|mouthfunnel|mouthpucker|^oh$|^ou$/.test(n) ? "round" :
+                       /viseme_i|viseme_e|mouthsmile|mouthstretch|^ih$|^ee$/.test(n) ? "wide" : /eyeblink|blink/.test(n) ? "blink" : null;
+          if (kind) custom.morphs.push({mesh: o, idx, kind});
+        }
+      }
+      if (!custom.head && o.isBone && /^(head|mixamorighead|neck)$/i.test(o.name.replace(/[^a-z]/gi, ""))) custom.head = o;
+    });
+    if (gltf.animations.length) { custom.mixer = new THREE.AnimationMixer(root); const idle = gltf.animations.find(a => /idle/i.test(a.name)) || gltf.animations[0]; custom.mixer.clipAction(idle).play(); }
+    robot.visible = false; scene.add(root); custom.root = root;
+    const h = new THREE.Box3().setFromObject(root).max.y;
+    LOOK.set(0, h * 0.8, 0); custom.camY = h * 0.82; resize();
+    console.log("robot.glb загружен; морф-цели рта:", custom.morphs.length, "кость головы:", custom.head && custom.head.name);
+  }, undefined, e => console.warn("robot.glb не загрузился:", e));
+}).catch(() => {});
+
+// ---------------- РЕЖИМ 360°: полный рост, поворот ползунком, пальцем и кнопками ракурсов
+const view = {on: false, angle: 0, target: 0, auto: true, drag: null};
+const ui360 = document.getElementById("v360ui"), slider = document.getElementById("v360slider");
+function set360(on){
+  view.on = on; platform.visible = on; ui360.classList.toggle("hidden", !on);
+  document.getElementById("v360btn").classList.toggle("on", on);
+  if (!on) { view.target = 0; } view.auto = on; resize();
+}
+document.getElementById("v360btn").onclick = () => set360(!view.on);
+slider.oninput = () => { view.auto = false; view.target = slider.value / 180 * Math.PI; };
+document.querySelectorAll("[data-angle]").forEach(b => b.onclick = () => { view.auto = false; view.target = +b.dataset.angle / 180 * Math.PI; });
+renderer.domElement.addEventListener("pointerdown", e => { if (view.on) { view.drag = e.clientX; view.auto = false; } });
+addEventListener("pointerup", () => view.drag = null);
+addEventListener("pointermove", e => { if (view.on && view.drag !== null) { view.target += (e.clientX - view.drag) * 0.01; view.drag = e.clientX; } });
+
+// ---------------- анимация
+const clock = new THREE.Clock();
+let pointer = new THREE.Vector2(0, 0), blinkAt = 1.5, blinkT = -1, celebrateT = -1;
+let mouthOpen = 0, mouthWide = 0.4, mouthRound = 0;
+addEventListener("pointermove", e => pointer.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1));
+const lerp = THREE.MathUtils.lerp;
+const api = { state: "idle", celebrate(){ celebrateT = 0; } };
+window.robot = api;
+
+function tick(){
+  const dt = Math.min(clock.getDelta(), 0.05), time = clock.elapsedTime, st = api.state, k = 1 - Math.pow(0.002, dt);
+  chest.scale.y = 1 + Math.sin(time * 1.5) * 0.006; robot.position.y = view.on ? 0.03 : Math.sin(time * 1.1) * 0.003;
+  // голова: следит за курсором; «слушаю» — наклон; «думаю» — взгляд в сторону
+  if (view.on && view.auto) view.target += dt * 0.35;
+  view.angle = lerp(view.angle, view.target, 1 - Math.pow(0.001, dt));
+  robot.rotation.y = view.angle; if (custom.root) { custom.root.rotation.y = view.angle; custom.root.position.y = view.on ? 0.028 : 0; }
+  if (view.on && !view.drag) slider.value = ((view.angle * 180 / Math.PI) % 360 + 360) % 360;
+  pRing.material.emissiveIntensity = 1.6 + Math.sin(time * 2) * 0.6;
+  const follow = view.on ? 0 : 1;
+  let yaw = pointer.x * 0.35 * follow, pitch = -pointer.y * 0.15 * follow, roll = 0;
+  if (st === "listen") { roll = 0.14; yaw *= 0.4; pitch = 0.05; }
+  if (st === "think") { pitch = -0.1; yaw = -0.18 + Math.sin(time * 0.7) * 0.05; roll = 0.06; }
+  if (st === "speak") { yaw = Math.sin(time * 0.9) * 0.08 + pointer.x * 0.1; pitch = Math.sin(time * 1.7) * 0.035; }
+  head.rotation.y = lerp(head.rotation.y, yaw, k * 0.6); head.rotation.x = lerp(head.rotation.x, pitch, k * 0.6); head.rotation.z = lerp(head.rotation.z, roll, k * 0.5);
+  neck.rotation.y = head.rotation.y * 0.3;
+  const ledColor = st === "listen" ? 0xff6b6b : st === "think" ? 0xffd166 : 0x38d5ff;
+  for (const e of eyes) {
+    e.iris.material.emissive.set(ledColor);
+    const ty = st === "think" ? 0.3 : pointer.y * 0.25, tx = st === "think" ? 0.35 : pointer.x * 0.35;
+    e.aim.rotation.x = lerp(e.aim.rotation.x, -ty, k); e.aim.rotation.y = lerp(e.aim.rotation.y, tx, k);
+    e.brow.position.y = lerp(e.brow.position.y, st === "think" ? 0.03 : st === "listen" ? 0.029 : 0.026, k);
+  }
+  if (time > blinkAt) { blinkT = 0; blinkAt = time + 2 + Math.random() * 3.5; }
+  let lid = -0.8;
+  if (blinkT >= 0) { blinkT += dt; const p = blinkT / 0.15; lid = p < 1 ? lerp(-0.8, 1.3, Math.sin(p * Math.PI)) : -0.8; if (p >= 1) blinkT = -1; }
+  lids.forEach(l => { l.rotation.x = lid; l.visible = blinkT >= 0; });
+  sensors.forEach((d, i) => { d.material.emissive.set(ledColor); d.material.emissiveIntensity = 1.5 + Math.sin(time * (st === "listen" ? 9 : 2) + i) * 1.2; });
+  const ledI = st === "speak" ? 0.8 + mouthOpen * 1.6 : st === "think" ? 1 + Math.sin(time * 10) * 0.4 : 1.1;
+  leds.forEach(l => l.material.emissiveIntensity = ledI); neckGlow.material.emissiveIntensity = 1.8 + Math.sin(time * 2) * 0.5;
+  // губы
+  const [o, w, r] = lips.sample();
+  mouthOpen = lerp(mouthOpen, o, 1 - Math.pow(0.00001, dt)); mouthWide = lerp(mouthWide, w, k); mouthRound = lerp(mouthRound, r, k);
+  const width = 0.95 + mouthWide * 0.22 - mouthRound * 0.3;
+  cavity.scale.set(0.018 * width, 0.0012 + mouthOpen * 0.0125, 1);
+  upperLip.position.y = 0.0032 + mouthOpen * 0.002; upperLip.scale.set(1, width, 1);
+  lowerLip.position.y = -0.004 - mouthOpen * 0.0125; lowerLip.scale.set(1, width * 0.95, 1);
+  upperLip.position.z = 0.0015 + mouthRound * 0.003; lowerLip.position.z = 0.001 + mouthRound * 0.003;
+  // руки и кисти
+  const kk = k * 0.55;
+  if (celebrateT >= 0) {
+    celebrateT += dt; const wave = Math.sin(time * 10) * 0.2;
+    applyPose(arms[0], {...P.up, sz: 0.25 + wave}, k); applyPose(arms[1], {...P.up, sz: 0.25 - wave}, k);
+    if (celebrateT > 2.6) celebrateT = -1;
+  } else if (st === "speak") {
+    const a = Math.sin(time * 2.1) * 0.5 + 0.5;
+    applyPose(arms[0], {...P.palmUp, sx: P.palmUp.sx - a * 0.18, ex: P.palmUp.ex - a * 0.2}, kk);
+    applyPose(arms[1], {...P.rest, ex: -1.1 - (1 - a) * 0.25}, kk);
+  } else if (st === "think") {
+    applyPose(arms[0], P.rest, kk); applyPose(arms[1], P.point, kk);
+  } else if (st === "listen") {
+    applyPose(arms[0], P.rest, kk); applyPose(arms[1], P.ear, kk);
+  } else {
+    const s = Math.sin(time * 1.5) * 0.03, base = view.on ? P.hang : P.rest;
+    applyPose(arms[0], {...base, sx: base.sx + s}, kk); applyPose(arms[1], {...base, sx: base.sx - s}, kk);
+  }
+  if (custom.root) {
+    if (custom.mixer) custom.mixer.update(dt);
+    const blink = blinkT >= 0 ? Math.sin(Math.min(1, blinkT / 0.15) * Math.PI) : 0;
+    for (const m of custom.morphs) m.mesh.morphTargetInfluences[m.idx] =
+      m.kind === "open" ? mouthOpen : m.kind === "round" ? mouthRound * mouthOpen : m.kind === "wide" ? (mouthWide - 0.4) * mouthOpen : blink;
+    if (custom.head) { custom.head.rotation.y = head.rotation.y; custom.head.rotation.x = head.rotation.x; custom.head.rotation.z = head.rotation.z; }
+    const g = custom.rig;
+    if (g) {                                                        // оси модели: Z — вверх, −Y — вперёд
+      g.head.rotation.z = head.rotation.y; g.head.rotation.x = head.rotation.x; g.head.rotation.y = -head.rotation.z;
+      g.mouthG.scale.z = 1 + mouthOpen * 3.2; g.mouthG.scale.x = 0.9 + mouthWide * 0.25 - mouthRound * 0.3;
+      g.chinG.position.z = g.chinZ - mouthOpen * 0.035;
+      const blinkK = blinkT >= 0 ? 1 - Math.sin(Math.min(1, blinkT / 0.15) * Math.PI) * 0.9 : 1;
+      g.eyes.forEach(e => e.scale.z = blinkK);
+      g.irises.forEach(o => o.material.emissive.set(ledColor));
+      g.glowing.forEach((o, i) => { if (!/iris/.test(o.name)) o.material.emissiveIntensity = 1.2 + Math.sin(time * 2 + i) * 0.3 + (st === "speak" ? mouthOpen * 1.5 : 0); });
+      // руки: sx — вперёд (−X), sz — в сторону, ex — сгиб локтя
+      const L = THREE.MathUtils.lerp, kk2 = k * 0.5;
+      const poseArm = (a, sx, side, ex, curl) => { a.sh.rotation.x = L(a.sh.rotation.x, sx, kk2); a.sh.rotation.y = L(a.sh.rotation.y, side * a.side, kk2);
+        a.el.rotation.x = L(a.el.rotation.x, ex, kk2); a.fingers.forEach(f => f.rotation.x = L(f.rotation.x, curl, kk2)); };
+      const [aL, aR] = g.arms, w = Math.sin(time * 2.1) * 0.5 + 0.5, idle = Math.sin(time * 1.5) * 0.03;
+      if (celebrateT >= 0) { poseArm(aL, 0, -2.6 + Math.sin(time * 10) * 0.2, 0, 0); poseArm(aR, 0, -2.6 - Math.sin(time * 10) * 0.2, 0, 0); }
+      else if (st === "speak") { poseArm(aL, -0.25 - w * 0.2, -0.1, -1.1 - w * 0.4, -0.2); poseArm(aR, -0.1, -0.05, -0.5 - (1 - w) * 0.4, -0.3); }
+      else if (st === "think") { poseArm(aL, -0.05, -0.05, -0.2, -0.4); poseArm(aR, -0.7, 0.25, -2.3, -0.9); }
+      else if (st === "listen") { poseArm(aL, -0.05, -0.05, -0.25, -0.4); poseArm(aR, -0.35, -0.1, -1.2, -0.5); }
+      else { poseArm(aL, -0.08 + idle, -0.06, -0.25, -0.35); poseArm(aR, -0.08 - idle, -0.06, -0.25, -0.35); }
+    }
+  }
+  camera.lookAt(LOOK);
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+function resize(){
+  const w = stage.clientWidth, h = Math.max(stage.clientHeight, 300);
+  renderer.setSize(w, h, false); camera.aspect = w / h;
+  const narrow = w / h < 0.9;
+  if (view.on) { LOOK.set(0, 1.0, 0); camera.position.set(0, 1.1, narrow ? 5.8 : 4.6); }
+  else if (custom.camY) { LOOK.set(0, custom.camY * 0.9, 0); camera.position.set(0, custom.camY * 0.93, narrow ? 3.0 : 2.3); }
+  else { LOOK.set(0, 1.38, 0); camera.position.set(0, 1.45, narrow ? 2.2 : 1.6); }
+  camera.updateProjectionMatrix();
+}
+window.robotResize = () => requestAnimationFrame(resize);
+window.__robotDebug = {arms, P, applyPose, api, camera, LOOK, resize, custom};
+new ResizeObserver(resize).observe(stage); resize(); tick();
+</script>
+</body></html>
