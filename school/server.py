@@ -602,16 +602,10 @@ def ask_claude(task, student_answer, subject, lang, correct_answer="") -> dict:
 
 
 def ask_local(task, student_answer, subject, lang, correct_answer="") -> dict:
-    base = setting("tutor_url", "http://localhost:8000").rstrip("/")
-    url = base + "/tutor"
-    try:
-        resp = requests.post(url, timeout=(3, 30), json={
-            "subject": subject, "language": lang, "task": task,
-            "correct_answer": correct_answer or "?", "student_answer": student_answer or "?"})
-    except requests.ConnectionError:
-        hint = (" Адрес localhost работает только на том же компьютере, где запущен Docker-сервис; "
-                "на Streamlit Cloud его нет — выберите Claude API." if re.search(r"//(localhost|127\.0\.0\.1)", base) else "")
-        raise RuntimeError(f"Сервис Qwen /tutor по адресу {base} не запущен или недоступен.{hint}") from None
+    url = setting("tutor_url", "http://localhost:8000").rstrip("/") + "/tutor"
+    resp = requests.post(url, timeout=(3, 12), json={
+        "subject": subject, "language": lang, "task": task,
+        "correct_answer": correct_answer or "?", "student_answer": student_answer or "?"})
     if resp.status_code != 200:
         raise HTTPException(502, f"tutor: {resp.text[:300]}")
     return resp.json()
@@ -659,7 +653,7 @@ def tutor_reply(task, student_answer, subject, lang, correct_answer="") -> dict:
     providers = {"claude": ask_claude, "qwen": ask_qwen, "local": ask_local}
     # выбранный источник, затем остальные доступные — чтобы подсказка была всегда
     order = [chosen] + [m for m in ("claude", "qwen", "local") if m != chosen and provider_ready(m)]
-    data, mode, failures = {}, "offline", []
+    data, mode = {}, "offline"
     for name in order:
         ask = providers.get(name)
         if ask is None:
@@ -674,17 +668,9 @@ def tutor_reply(task, student_answer, subject, lang, correct_answer="") -> dict:
             LAST_ERROR.clear()
             break
         except Exception as exc:  # подсказка нужна всегда — пробуем следующий источник
-            detail = str(getattr(exc, "detail", None) or exc or type(exc).__name__)
-            if detail == "no_api_key":
-                detail = "ключ Anthropic не задан (Streamlit → Settings → Secrets: ANTHROPIC_API_KEY)"
-            failures.append({"mode": name, "error": detail[:400]})
+            detail = getattr(exc, "detail", None) or str(exc) or type(exc).__name__
+            LAST_ERROR.update({"mode": name, "error": str(detail)[:300], "time": time.time()})
             logger.warning("Tutor backend %s failed: %s", name, detail)
-    if not data:
-        if "claude" not in order:
-            failures.append({"mode": "claude", "error": "ключ Anthropic не задан (Streamlit → Settings → Secrets: ANTHROPIC_API_KEY)"})
-        LAST_ERROR.clear()
-        LAST_ERROR.update({"mode": ", ".join(f["mode"] for f in failures), "time": time.time(), "all": failures,
-                           "error": " | ".join(f"{f['mode']}: {f['error']}" for f in failures)})
     secret = correct_answer or str(data.get("final_answer") or "")
     student_right = bool(student_answer) and bool(secret) and is_same_answer(student_answer, secret)
     fb = FALLBACK[lang]
@@ -972,31 +958,10 @@ def admin_set_settings(body: SettingsIn, user=Depends(need_role("admin"))):
 @app.post("/api/admin/test_tutor")
 def admin_test_tutor(user=Depends(need_role("admin"))):
     """Пробная подсказка: какой источник ответил и почему другие — нет."""
-    checks = []
-    for name, ask in (("claude", ask_claude), ("local", ask_local), ("qwen", None)):
-        started = time.time()
-        if name == "qwen":                     # модель не грузим — только проверяем, можно ли
-            ok = qwen_available()
-            checks.append({"mode": name, "ok": ok, "seconds": 0,
-                           "error": "" if ok else "torch/transformers не установлены (на Streamlit Cloud — нормально)"})
-            continue
-        if name == "claude" and not anthropic_keys():
-            checks.append({"mode": name, "ok": False, "seconds": 0,
-                           "error": "ключ Anthropic не задан (Streamlit → Settings → Secrets: ANTHROPIC_API_KEY)"})
-            continue
-        try:
-            r = ask("Вычислите 1/3 + 1/4", "2/7", "math", "ru", "7/12")
-            ok = isinstance(r, dict) and bool(r.get("hint_steps"))
-            checks.append({"mode": name, "ok": ok, "seconds": round(time.time() - started, 1), "error": "" if ok else "пустой ответ"})
-        except Exception as exc:  # noqa: BLE001
-            detail = str(getattr(exc, "detail", None) or exc)
-            checks.append({"mode": name, "ok": False, "seconds": round(time.time() - started, 1), "error": detail[:400]})
-    working = next((c["mode"] for c in checks if c["ok"]), None)
-    return {"chosen": setting("mode"), "checks": checks, "working": working, "voice": voice_configured(),
-            # совместимость со старым интерфейсом
-            "mode": working or "offline", "seconds": next((c["seconds"] for c in checks if c["ok"]), 0),
-            "error": {"mode": ", ".join(c["mode"] for c in checks if not c["ok"]),
-                      "error": " | ".join(f"{c['mode']}: {c['error']}" for c in checks if not c["ok"])}}
+    started = time.time()
+    reply = tutor_reply("Вычислите 1/3 + 1/4", "2/7", "math", "ru", "7/12")
+    return {"mode": reply["mode"], "seconds": round(time.time() - started, 1), "error": dict(LAST_ERROR),
+            "voice": voice_configured(), "sample": reply["hint_steps"][:1]}
 
 
 @app.get("/api/config")

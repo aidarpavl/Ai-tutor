@@ -99,8 +99,6 @@ TX = {
   ai_ok="✅ Кеңес көзі жұмыс істейді: {m} ({s} с)", ai_failed="⚠️ ИИ жауап бермеді ({m}): {e}",
   key_src_panel="Әкімші панеліндегі кілт", key_src_secrets="Streamlit Secrets кілті",
   key_bad_format="Anthropic кілтіне ұқсамайды (sk-ant-… деп басталуы керек)", key_clear="🗑 Панельдегі кілтті өшіру (Secrets кілтін қолдану)",
-  ai_none="Бірде-бір ИИ көзі жұмыс істемейді. Ең оңайы: console.anthropic.com сайтында жаңа кілт жасап, Streamlit → Settings → Secrets ішіне ANTHROPIC_API_KEY = \"sk-ant-...\" деп қойыңыз.",
-  use_working="✅ «{m}» көзін қолдану",
   voice_ok="🔊 Айгүл дауысы қосулы", voice_off="🔇 Дауыс қосылмаған: requirements.txt ішінде edge-tts болуы керек"),
  "ru": dict(app="Робот-репетитор", tagline="Не говорю ответ — помогаю решить самому", lang="🌐 Язык", logout="Выйти",
   login_tab="Вход", reg_tab="Регистрация", forgot_tab="Забыли пароль", admin_tab="Админ",
@@ -143,8 +141,6 @@ TX = {
   ai_ok="✅ Источник подсказок работает: {m} ({s} с)", ai_failed="⚠️ ИИ не ответил ({m}): {e}",
   key_src_panel="Ключ из админ-панели", key_src_secrets="Ключ из Streamlit Secrets",
   key_bad_format="не похож на ключ Anthropic (должен начинаться с sk-ant-)", key_clear="🗑 Удалить ключ из панели (брать из Secrets)",
-  ai_none="Ни один источник ИИ не работает. Проще всего: создайте новый ключ на console.anthropic.com и вставьте его в Streamlit → Settings → Secrets строкой ANTHROPIC_API_KEY = \"sk-ant-...\".",
-  use_working="✅ Использовать «{m}»",
   voice_ok="🔊 Голос Айгуль включён", voice_off="🔇 Голос не подключён: в requirements.txt должен быть edge-tts"),
 }
 ERR = {
@@ -420,8 +416,7 @@ def robot_page():
             if res.get("mode") == "offline":
                 st.caption(T("mode_offline"))
                 if user and user["role"] == "admin" and S.LAST_ERROR:
-                    for f in S.LAST_ERROR.get("all", [S.LAST_ERROR]):
-                        st.warning(T("ai_failed", m=f.get("mode", ""), e=f.get("error", "")))
+                    st.warning(T("ai_failed", m=S.LAST_ERROR.get("mode", ""), e=S.LAST_ERROR.get("error", "")))
             steps = "".join(f"<li>{h}</li>" for h in res["hint_steps"])
             st.markdown(f"<div class='sec'><h4>{T('diag')}</h4>{res['diagnosis']}{' · ' + T('masked') if res.get('masked') else ''}</div>"
                         f"<div class='sec'><h4>{T('steps')}</h4><ol style='margin:0;padding-left:20px'>{steps}</ol></div>"
@@ -627,23 +622,11 @@ def settings_page():
             with st.spinner(T("thinking")):
                 r = call(S.admin_test_tutor, user=user)
             if r:
-                names = {"claude": T("mode_claude"), "local": T("mode_local"), "qwen": T("mode_qwen")}
-                for c in r["checks"]:
-                    if c["ok"]:
-                        st.success(f"✅ {names[c['mode']]} — {c['seconds']} с")
-                    else:
-                        st.error(f"❌ {names[c['mode']]}: {c['error']}")
-                ss["_working_mode"] = r["working"] if r["working"] and r["working"] != r["chosen"] else None
-                if not r["working"]:
-                    st.warning(T("ai_none"))
+                if r["mode"] != "offline":
+                    st.success(T("ai_ok", m=r["mode"], s=r["seconds"]))
+                else:
+                    st.error(T("ai_failed", m=r["error"].get("mode", "—"), e=r["error"].get("error", "нет ключа / источника")))
                 st.caption(T("voice_ok") if r["voice"] else T("voice_off"))
-        if ss.get("_working_mode"):
-            wm = ss["_working_mode"]
-            if st.button(T("use_working", m={"claude": T("mode_claude"), "local": T("mode_local"), "qwen": T("mode_qwen")}[wm]), type="primary"):
-                if call(S.admin_set_settings, S.SettingsIn(mode=wm), user=user):
-                    ss["_working_mode"] = None
-                    st.success(T("saved"))
-                    st.rerun()
         st.subheader(T("backup"))
         st.caption(T("cloud_note"))
         dbp = Path(S.DB_PATH)
