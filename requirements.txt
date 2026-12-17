@@ -1,4 +1,11 @@
+# Общие зависимости: Streamlit-приложение с роботом (streamlit run app.py),
+# школьная платформа FastAPI, бенч и тесты. Без torch — так ставится на Streamlit Cloud.
+# Образ для жюри использует docker/requirements.txt.
+# Qwen3.5-0.8B прямо в приложении: pip install -r requirements-qwen.txt
+streamlit>=1.40
 fastapi>=0.110
 uvicorn>=0.29
 pydantic>=2.6
 requests>=2.31
+pandas>=2.0
+edge-tts>=7.0       # голос Айгуль (kk-KZ-AigulNeural) без ключа

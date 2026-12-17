@@ -11,6 +11,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("SCHOOL_DB", str(tmp_path / "t.db"))
     monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("TUTOR_URL", "http://localhost:8000")
     import school.server as s
     s = importlib.reload(s)
     # репетитор подменяем: без сети и модели
@@ -116,5 +117,116 @@ def test_tutor_down_keeps_attempt(client, monkeypatch):
     st = c.post("/api/register", json={"login": "stud9", "password": "pass123", "full_name": "Ученик"}).json()["token"]
     c.post("/api/classes/join", json={"code": cls["code"]}, headers=auth(st))
     r = c.post(f"/api/assignments/{aid}/answer", json={"answer": "5"}, headers=auth(st))
-    assert r.status_code == 200 and r.json()["tutor_error"] == "tutor_unavailable"
-    assert c.post("/api/tutor", json={"task": "2+2"}).status_code == 503
+    assert r.status_code == 200
+    body = r.json()
+    assert body["attempt"] == 1 and not body["correct"]
+    assert body["tutor"]["mode"] == "offline" and body["tutor"]["hint_steps"]
+    hint = c.post("/api/tutor", json={"task": "2+2", "language": "kk"})
+    assert hint.status_code == 200 and hint.json()["mode"] == "offline"
+    assert hint.json()["hint_steps"][0].startswith("Не берілгенін")
+    correct = c.post(f"/api/assignments/{aid}/answer", json={"answer": "4"}, headers=auth(st))
+    assert correct.json()["points"] == 2
+
+
+def test_offline_hints_and_provider_recovery(client, monkeypatch):
+    c, s = client
+    monkeypatch.delenv("TUTOR_URL")
+    monkeypatch.setattr(s, "DB_PATH", s.DB_PATH + ".fresh")
+    s.init_db()
+    assert s.setting("mode") == "offline"
+
+    task = {"task": "2+2", "language": "kk"}
+    r = c.post("/api/tutor", json=task)
+    assert r.status_code == 200 and r.json()["mode"] == "offline"
+
+    adm = c.post("/api/login", json={"login": "admin", "password": "admin-pass", "admin": True}).json()["token"]
+    settings = "/api/admin/settings"
+    assert c.post(settings, headers=auth(adm), json={"mode": "claude"}).status_code == 200
+    assert c.post("/api/tutor", json=task).json()["mode"] == "offline"
+
+    assert c.post(settings, headers=auth(adm), json={"mode": "local"}).status_code == 200
+    healthy_provider = s.ask_local
+    monkeypatch.setattr(s, "ask_local", lambda *args: {"hint_steps": "invalid response"})
+    assert c.post("/api/tutor", json=task).json()["mode"] == "offline"
+    assert c.get(settings, headers=auth(adm)).json()["mode"] == "local"
+
+    monkeypatch.setattr(s, "ask_local", healthy_provider)
+    r = c.post("/api/tutor", json=task)
+    assert r.status_code == 200 and r.json()["mode"] == "local"
+
+
+def test_admin_secret_updates_existing_database(client, monkeypatch):
+    c, s = client
+    endpoint = "/api/login"
+    credentials = {"login": "admin", "password": "admin-pass", "admin": True}
+    first = c.post(endpoint, json=credentials)
+    assert first.status_code == 200
+    original_token = first.json()["token"]
+    original_user = first.json()["user"]
+
+    monkeypatch.setenv("ADMIN_PASSWORD", "new-secret-42")
+    s.init_db()
+    assert c.post(endpoint, json=credentials).status_code == 401
+    assert c.get("/api/me", headers=auth(original_token)).status_code == 401
+    credentials["password"] = "new-secret-42"
+    updated = c.post(endpoint, json=credentials)
+    assert updated.status_code == 200
+    assert updated.json()["user"] == original_user
+
+    assert c.post("/api/password", headers=auth(updated.json()["token"]), json={
+        "old_password": "new-secret-42", "new_password": "chosen-in-app",
+    }).status_code == 200
+    s.init_db()
+    credentials["password"] = "chosen-in-app"
+    assert c.post(endpoint, json=credentials).status_code == 200
+
+
+def test_hint_is_returned_before_cloud_speech(client, monkeypatch):
+    c, s = client
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+
+    def unavailable(text, language="kk"):
+        return None
+
+    monkeypatch.setattr(s, "submit_voice", unavailable)
+    answer = c.post("/api/tutor", json={"task": "2+3", "language": "kk"})
+    assert answer.status_code == 200
+    data = answer.json()
+    assert data["hint_steps"] and "voice_audio" not in data
+    ticket = data["voice_ticket"]
+    assert c.post("/api/voice", json={**ticket, "text": "other text"}).status_code == 403
+    assert c.post("/api/voice", json=ticket).status_code == 503
+
+
+def test_rejected_panel_key_falls_back_to_secrets_key(client, monkeypatch):
+    """Ключ из админ-панели отклонён (401) → берётся ключ из Secrets; ключ очищается от мусора."""
+    c, s = client
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ' "sk-ant-good-1234"\n')
+    with s.db() as con:
+        con.execute("INSERT INTO settings(key,value) VALUES('anthropic_key','sk-ant-bad-0000') "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    used = []
+
+    class R:
+        def __init__(self, code, body): self.status_code, self._b = code, body
+        def json(self): return self._b
+
+    def fake_post(url, timeout=None, json=None, headers=None):
+        used.append(headers["x-api-key"])
+        if headers["x-api-key"] != "sk-ant-good-1234":
+            return R(401, {"error": {"message": "invalid x-api-key"}})
+        return R(200, {"content": [{"type": "text", "text":
+                 '{"final_answer":"5","diagnosis":"Д","hint_steps":["a","b"],"check_question":"?"}'}]})
+
+    monkeypatch.setattr(s.requests, "post", fake_post)
+    assert s.ask_claude("2+3", "6", "math", "ru")["hint_steps"] == ["a", "b"]
+    assert used == ["sk-ant-bad-0000", "sk-ant-good-1234"]
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "wrong-key")
+    used.clear()
+    import pytest
+    with pytest.raises(RuntimeError) as e:
+        s.ask_claude("2+3", "6", "math", "ru")
+    assert "401" in str(e.value) and "sk-ant-" in str(e.value) and "console.anthropic.com" in str(e.value)
+    assert s.clean_key(' Bearer sk-ant-x​\n') == "sk-ant-x"

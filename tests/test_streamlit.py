@@ -13,6 +13,7 @@ def srv(tmp_path, monkeypatch):
     monkeypatch.setenv("SCHOOL_DB", str(tmp_path / "st.db"))
     monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("TUTOR_URL", "http://localhost:8000")
     import school.server as s
     s = importlib.reload(s)
     monkeypatch.setattr(s, "ask_local", lambda task, sa, subj, lang, ca="": {
@@ -95,3 +96,23 @@ def test_admin_login_tab(srv):
     assert srv.current_user("Bearer " + at.session_state.token)["role"] == "admin"
     assert "👥 Пользователи" in at.sidebar.radio[1].options
     assert pw
+
+
+def test_guest_hint_renders_while_voice_is_pending(srv, monkeypatch):
+    from concurrent.futures import Future
+
+    job = Future()
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+    monkeypatch.setattr("school.voice.submit_voice", lambda text, language="kk": job)
+    at = run(st_testing.AppTest.from_file(APP))
+    run(btn(at, "Қонақ").click())
+    at.text_area[0].set_value("2 + 3 = ?")
+    run(btn(at, "Кеңес").click())
+    assert at.session_state.speak["pending"]
+    assert at.session_state.answer["hint_steps"]
+    assert any("Қате бар" in item.value for item in at.markdown)
+    job.set_exception(RuntimeError("voice unavailable"))
+    run(at)
+    assert not at.session_state.speak["pending"]
+    assert at.session_state.answer["hint_steps"]

@@ -5,7 +5,8 @@ ARG BASE_IMAGE=ghcr.io/pavlentiyys/ai-hackathon-base:latest
 FROM ${BASE_IMAGE}
 
 WORKDIR /srv/tutor
-COPY requirements.txt .
+# зависимости только сервиса /tutor (Streamlit-интерфейс в образ не входит)
+COPY docker/requirements.txt requirements.txt
 RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
 
 COPY app/ app/

@@ -5,8 +5,8 @@ Streamlit Cloud:   Main file path = streamlit_app/streamlit_app.py  (в репо
                    Secrets: ANTHROPIC_API_KEY, ADMIN_PASSWORD (см. .streamlit/secrets.toml.example)
 
 Логика (аккаунты, классы, баллы 3/2/1/0, журнал, рейтинг, подсказки без ответа) — та же, что в
-school/server.py: функции вызываются напрямую, база — та же SQLite. 3D-робот — компонент
-streamlit_app/robot_component (говорит голосом, двигает губами, слушает микрофон).
+school/server.py: функции вызываются напрямую, база — та же SQLite. Робот — компонент
+streamlit_app/robot_component (озвучивает подсказки, меняет позы и слушает микрофон).
 """
 from __future__ import annotations
 
@@ -26,11 +26,25 @@ sys.path.insert(0, str(ROOT))
 st.set_page_config(page_title="Робот-ұстаз", page_icon="🤖", layout="wide", initial_sidebar_state="auto")
 
 # секреты Streamlit → переменные окружения (до импорта сервера)
-for _k in ("ANTHROPIC_API_KEY", "ADMIN_PASSWORD", "ADMIN_LOGIN", "TUTOR_URL", "SCHOOL_DB"):
+for _k in ("AZURE_SPEECH_KEY", "AZURE_SPEECH_REGION", "ANTHROPIC_API_KEY", "ADMIN_PASSWORD", "ADMIN_LOGIN", "TUTOR_URL", "SCHOOL_DB"):
     try:
         if _k in st.secrets and not os.environ.get(_k):
             os.environ[_k] = str(st.secrets[_k])
     except Exception:  # noqa: BLE001 — файла секретов может не быть
+        pass
+# ключ Anthropic мог быть сохранён в Secrets под другим именем или в разделе
+if not os.environ.get("ANTHROPIC_API_KEY"):
+    try:
+        for _name in ("ANTHROPIC_API_KEY", "ANTHROPIC_KEY", "CLAUDE_API_KEY", "anthropic_api_key", "api_key"):
+            if _name in st.secrets and str(st.secrets[_name]).strip():
+                os.environ["ANTHROPIC_API_KEY"] = str(st.secrets[_name]); break
+        for _sec in ("anthropic", "claude", "ANTHROPIC"):
+            if not os.environ.get("ANTHROPIC_API_KEY") and _sec in st.secrets:
+                _v = st.secrets[_sec]
+                _k = (_v.get("api_key") or _v.get("ANTHROPIC_API_KEY") or _v.get("key")) if hasattr(_v, "get") else None
+                if _k:
+                    os.environ["ANTHROPIC_API_KEY"] = str(_k)
+    except Exception:  # noqa: BLE001
         pass
 os.environ.setdefault("SCHOOL_DB", str(ROOT / "school" / "school.db"))
 
@@ -38,6 +52,7 @@ from fastapi import HTTPException  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 import school.server as S  # noqa: E402
+from school.voice import submit_voice  # noqa: E402
 
 robot_component = components.declare_component("robot_ustaz", path=str(HERE / "robot_component"))
 
@@ -71,15 +86,20 @@ TX = {
   top="🏆 Үздіктер", bottom="📉 Төмен ұпайлар", recs="Ұсыныстар", ai_advice="🤖 ЖИ-кеңес", reset_pass="Құпиясөзді жаңарту",
   remove="Сыныптан шығару", student_col="Оқушы", my_place="Сыныптағы орның: {r} / {n}", download_csv="📥 Журналды жүктеу (CSV)",
   users="Пайдаланушылар", make_teacher="Мұғалім ету", make_student="Оқушы ету", settings="Баптаулар", source="Кеңес көзі",
-  mode_local="Qwen3.5-0.8B бөлек сервисте (/tutor, Docker)", mode_claude="Claude API", mode_qwen="Qwen3.5-0.8B осы қолданбаның ішінде", api_key="Anthropic API кілті",
+  mode_offline="Жалпы кеңес (офлайн)", mode_local="Qwen3.5-0.8B бөлек сервисте (/tutor, Docker)", mode_claude="Claude API", mode_qwen="Qwen3.5-0.8B осы қолданбаның ішінде", api_key="Anthropic API кілті",
   key_set="Кілт сақталған ({h}). Ауыстыру үшін жаңасын енгізіңіз.", key_none="Кілт енгізілмеген.", model="Claude моделі",
   tutor_url="Репетитор сервисінің мекенжайы", save="Сақтау", saved="Сақталды ✅", change_pass="Құпиясөзді ауыстыру",
   backup="💾 Базаның көшірмесі", backup_dl="📥 school.db жүктеу", restore_db="📤 Көшірмені қалпына келтіру",
   cloud_note="Streamlit Cloud қайта іске қосылғанда база өшуі мүмкін — журналды/базаны жүйелі түрде жүктеп алыңыз.",
   select_student="Оқушыны таңдаңыз", select_class="Сыныпты таңдаңыз", class_code_is="Сынып коды: **{c}** — оны оқушыларға беріңіз.",
   st_ready="Дайынмын! Сұрағыңды бер.", st_listen="Тыңдап тұрмын…", st_think="Ойланып жатырмын…", st_speak="Айтып жатырмын…",
-  no_voice_kk="Қазақ дауысы табылмады — орыс дауысымен оқимын", no_mic="Бұл браузер дауысты танымайды — Chrome немесе Edge ашыңыз.",
-  heard="🎤 Естідім: «{t}»", thinking="Ойланып жатырмын…", user_role="Рөлі"),
+  no_voice_kk="Айгүл дауысы қолжетімсіз. Дыбысты қайта қосып көріңіз.", no_mic="Бұл браузер дауысты танымайды — Chrome немесе Edge ашыңыз.",
+  heard="🎤 Естідім: «{t}»", thinking="Ойланып жатырмын…", user_role="Рөлі",
+  voice_prep="Айгүл дауысы дайындалуда…", tap_listen="▶ Тыңдау", check_ai="🔌 ИИ байланысын тексеру",
+  ai_ok="✅ Кеңес көзі жұмыс істейді: {m} ({s} с)", ai_failed="⚠️ ИИ жауап бермеді ({m}): {e}",
+  key_src_panel="Әкімші панеліндегі кілт", key_src_secrets="Streamlit Secrets кілті",
+  key_bad_format="Anthropic кілтіне ұқсамайды (sk-ant-… деп басталуы керек)", key_clear="🗑 Панельдегі кілтті өшіру (Secrets кілтін қолдану)",
+  voice_ok="🔊 Айгүл дауысы қосулы", voice_off="🔇 Дауыс қосылмаған: requirements.txt ішінде edge-tts болуы керек"),
  "ru": dict(app="Робот-репетитор", tagline="Не говорю ответ — помогаю решить самому", lang="🌐 Язык", logout="Выйти",
   login_tab="Вход", reg_tab="Регистрация", forgot_tab="Забыли пароль", admin_tab="Админ",
   login="Логин", password="Пароль", sign_in="Войти", full_name="Имя и фамилия", login_rule="3–32 символа: латиница, цифры, _ . -",
@@ -108,15 +128,20 @@ TX = {
   top="🏆 Топ лучших", bottom="📉 Низкие баллы", recs="Рекомендации", ai_advice="🤖 ИИ-совет", reset_pass="Сбросить пароль",
   remove="Исключить из класса", student_col="Ученик", my_place="Твоё место в классе: {r} из {n}", download_csv="📥 Скачать журнал (CSV)",
   users="Пользователи", make_teacher="Сделать учителем", make_student="Сделать учеником", settings="Настройки", source="Источник подсказок",
-  mode_local="Qwen3.5-0.8B на отдельном сервисе (/tutor, Docker)", mode_claude="Claude API", mode_qwen="Qwen3.5-0.8B внутри приложения", api_key="Ключ Anthropic API",
+  mode_offline="Общая подсказка (офлайн)", mode_local="Qwen3.5-0.8B на отдельном сервисе (/tutor, Docker)", mode_claude="Claude API", mode_qwen="Qwen3.5-0.8B внутри приложения", api_key="Ключ Anthropic API",
   key_set="Ключ сохранён ({h}). Чтобы заменить — введите новый.", key_none="Ключ не задан.", model="Модель Claude",
   tutor_url="Адрес сервиса репетитора", save="Сохранить", saved="Сохранено ✅", change_pass="Сменить пароль",
   backup="💾 Резервная копия базы", backup_dl="📥 Скачать school.db", restore_db="📤 Восстановить из копии",
   cloud_note="На Streamlit Cloud база может стереться при перезапуске — регулярно скачивайте журнал/копию базы.",
   select_student="Выберите ученика", select_class="Выберите класс", class_code_is="Код класса: **{c}** — раздайте его ученикам.",
   st_ready="Готов! Задай вопрос.", st_listen="Слушаю…", st_think="Думаю…", st_speak="Говорю…",
-  no_voice_kk="Казахский голос не найден — читаю русским голосом", no_mic="Этот браузер не распознаёт речь — откройте Chrome или Edge.",
-  heard="🎤 Услышал: «{t}»", thinking="Думаю…", user_role="Роль"),
+  no_voice_kk="Голос Айгуль недоступен. Попробуйте воспроизвести ещё раз.", no_mic="Этот браузер не распознаёт речь — откройте Chrome или Edge.",
+  heard="🎤 Услышал: «{t}»", thinking="Думаю…", user_role="Роль",
+  voice_prep="Готовлю голос Айгуль…", tap_listen="▶ Слушать", check_ai="🔌 Проверить подключение ИИ",
+  ai_ok="✅ Источник подсказок работает: {m} ({s} с)", ai_failed="⚠️ ИИ не ответил ({m}): {e}",
+  key_src_panel="Ключ из админ-панели", key_src_secrets="Ключ из Streamlit Secrets",
+  key_bad_format="не похож на ключ Anthropic (должен начинаться с sk-ant-)", key_clear="🗑 Удалить ключ из панели (брать из Secrets)",
+  voice_ok="🔊 Голос Айгуль включён", voice_off="🔇 Голос не подключён: в requirements.txt должен быть edge-tts"),
 }
 ERR = {
  "kk": dict(auth_required="Қайта кіріңіз.", forbidden="Рұқсат жоқ.", bad_credentials="Логин немесе құпиясөз қате.",
@@ -184,7 +209,7 @@ def me() -> dict | None:
 def logout():
     if ss.token:
         S.logout("Bearer " + ss.token)
-    for k in ("token", "assign", "answer", "banner", "speak", "open_class", "recovery_code"):
+    for k in ("token", "assign", "answer", "banner", "speak", "voice_job", "open_class", "recovery_code"):
         ss[k] = "" if k == "token" else None
     ss.guest = False
 
@@ -293,14 +318,40 @@ def speak_items(res: dict) -> list[str]:
     return items
 
 
-def show_answer(res: dict, banner=None, celebrate=False):
+def show_answer(res: dict, banner=None, celebrate=False, voice_ticket=None):
     ss.answer, ss.banner = res, banner
     items = speak_items(res) if res else ([banner[1]] if banner else [])
     if celebrate:
         items = [T("correct_say", p=banner[2])]
         ss.celebrate = str(time.time())
-    ss.speak = {"nonce": str(time.time()), "items": items}
+    ticket = res.get("voice_ticket") if res else voice_ticket
+    ss.voice_job = submit_voice(ticket["text"], ticket.get("language", ss.lang)) if ticket else None
+    ss.speak = {"nonce": str(time.time()), "items": items, "pending": ss.voice_job is not None}
     st.rerun()
+
+
+def robot_panel():
+    job = ss.get("voice_job")
+    if job is not None and job.done():
+        try:
+            audio = job.result()
+        except Exception:
+            audio = None
+        ss.speak = {**ss.speak, "pending": False, "voice_audio": audio}
+        ss.voice_job = None
+        st.rerun()
+    labels = {"ready": T("st_ready"), "listen": T("st_listen"), "think": T("st_think"), "speak": T("st_speak"),
+              "front": "Алды" if ss.lang == "kk" else "Спереди", "q34": "¾", "back": "Арты" if ss.lang == "kk" else "Сзади",
+              "side": "Бүйірі" if ss.lang == "kk" else "Сбоку", "noVoiceKk": T("no_voice_kk"), "noMic": T("no_mic"),
+              "mic": "🎤", "replay": "🔊", "voicePrep": T("voice_prep"), "tapToListen": T("tap_listen")}
+    heard = robot_component(lang=ss.lang, labels=labels, speak=ss.speak, celebrate=ss.celebrate, key="robot", default=None)
+    # текст с микрофона → в поле ввода
+    if isinstance(heard, dict) and heard.get("type") == "transcript" and heard.get("id") != ss.heard_id:
+        ss.heard_id = heard["id"]
+        target = "my_answer" if ss.assign else "task"
+        ss[target] = ((ss.get(target) or "") + " " + heard["text"]).strip()
+        st.toast(T("heard", t=heard["text"]))
+        st.rerun()
 
 
 def robot_page():
@@ -308,17 +359,7 @@ def robot_page():
         st.info(T("guest_banner"))
     left, right = st.columns([1.05, 1], gap="medium")
     with left:
-        labels = {"ready": T("st_ready"), "listen": T("st_listen"), "think": T("st_think"), "speak": T("st_speak"),
-                  "front": "Алды" if ss.lang == "kk" else "Спереди", "q34": "¾", "back": "Арты" if ss.lang == "kk" else "Сзади",
-                  "side": "Бүйірі" if ss.lang == "kk" else "Сбоку", "noVoiceKk": T("no_voice_kk"), "noMic": T("no_mic"),
-                  "mic": "🎤", "replay": "🔊"}
-        heard = robot_component(lang=ss.lang, labels=labels, speak=ss.speak, celebrate=ss.celebrate, key="robot", default=None)
-    # текст с микрофона → в поле ввода
-    if isinstance(heard, dict) and heard.get("type") == "transcript" and heard.get("id") != ss.heard_id:
-        ss.heard_id = heard["id"]
-        target = "my_answer" if ss.assign else "task"
-        ss[target] = ((ss.get(target) or "") + " " + heard["text"]).strip()
-        st.toast(T("heard", t=heard["text"]))
+        st.fragment(run_every=0.5 if ss.get("voice_job") is not None else None)(robot_panel)()
 
     with right:
         a = ss.assign
@@ -347,12 +388,12 @@ def robot_page():
                     if r:
                         a["my"] = {"attempts": r["attempt"], "solved": int(r["correct"]), "points": r["points"]}
                         if r["correct"]:
-                            show_answer(None, (True, T("correct", p=r["points"]), r["points"]), celebrate=True)
+                            show_answer(None, (True, T("correct", p=r["points"]), r["points"]), celebrate=True, voice_ticket=r.get("voice_ticket"))
                         else:
                             extra = f" — {ERR[ss.lang].get(r['tutor_error'], r['tutor_error'])}" if r.get("tutor_error") else ""
                             show_answer(r.get("tutor"), (False, T("wrong") + extra))
             if st.button(T("free_mode")):
-                ss.assign, ss.answer, ss.banner = None, None, None
+                ss.assign, ss.answer, ss.banner, ss.voice_job, ss.speak = None, None, None, None, None
                 st.rerun()
         else:
             subj = choose(st.selectbox, T("subject"), SUBJECTS, [T(x) for x in SUBJECTS])
@@ -372,6 +413,10 @@ def robot_page():
             (st.success if ss.banner[0] else st.error)(ss.banner[1])
         res = ss.answer
         if res:
+            if res.get("mode") == "offline":
+                st.caption(T("mode_offline"))
+                if user and user["role"] == "admin" and S.LAST_ERROR:
+                    st.warning(T("ai_failed", m=S.LAST_ERROR.get("mode", ""), e=S.LAST_ERROR.get("error", "")))
             steps = "".join(f"<li>{h}</li>" for h in res["hint_steps"])
             st.markdown(f"<div class='sec'><h4>{T('diag')}</h4>{res['diagnosis']}{' · ' + T('masked') if res.get('masked') else ''}</div>"
                         f"<div class='sec'><h4>{T('steps')}</h4><ol style='margin:0;padding-left:20px'>{steps}</ol></div>"
@@ -473,7 +518,7 @@ def classes_page():
     if j:
         df = journal_frame(j)
         if len(df):
-            st.dataframe(df, hide_index=True, use_container_width=True)
+            st.dataframe(df, hide_index=True, width="stretch")
             if not is_teacher:
                 s0 = j["students"][0]
                 st.success(T("my_place", r=s0["rank"], n=s0.get("class_size", "?")))
@@ -549,10 +594,15 @@ def settings_page():
         if s:
             with st.form("settings"):
                 st.subheader(T("settings"))
-                mode = choose(st.radio, T("source"), ["claude", "qwen", "local"], [T("mode_claude"), T("mode_qwen"), T("mode_local")], s["mode"])
+                mode = choose(st.radio, T("source"), ["claude", "qwen", "local", "offline"], [T("mode_claude"), T("mode_qwen"), T("mode_local"), T("mode_offline")], s["mode"])
                 key = st.text_input(T("api_key"), type="password",
                                     help=T("key_set", h=s["anthropic_key_hint"]) if s["anthropic_key_set"] else T("key_none"))
-                st.caption(T("key_set", h=s["anthropic_key_hint"]) if s["anthropic_key_set"] else T("key_none"))
+                if s.get("anthropic_keys"):
+                    for k in s["anthropic_keys"]:
+                        st.caption(f"🔑 {T('key_src_' + k['source'])}: {k['hint']}"
+                                   + ("" if k["format_ok"] else f" — ⚠️ {T('key_bad_format')}"))
+                else:
+                    st.caption(T("key_none"))
                 models = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
                 model = st.selectbox(T("model"), models, index=models.index(s["anthropic_model"]) if s["anthropic_model"] in models else 0)
                 url = st.text_input(T("tutor_url"), s["tutor_url"])
@@ -562,6 +612,21 @@ def settings_page():
                                         anthropic_key=key.strip() or None)
                     if call(S.admin_set_settings, body, user=user):
                         st.success(T("saved"))
+        if any(k["source"] == "panel" for k in (s or {}).get("anthropic_keys", [])):
+            if st.button(T("key_clear")):
+                if call(S.admin_set_settings, S.SettingsIn(anthropic_key=""), user=user):
+                    st.success(T("saved"))
+                    st.rerun()
+        st.subheader(T("check_ai"))
+        if st.button(T("check_ai"), key="check_ai"):
+            with st.spinner(T("thinking")):
+                r = call(S.admin_test_tutor, user=user)
+            if r:
+                if r["mode"] != "offline":
+                    st.success(T("ai_ok", m=r["mode"], s=r["seconds"]))
+                else:
+                    st.error(T("ai_failed", m=r["error"].get("mode", "—"), e=r["error"].get("error", "нет ключа / источника")))
+                st.caption(T("voice_ok") if r["voice"] else T("voice_off"))
         st.subheader(T("backup"))
         st.caption(T("cloud_note"))
         dbp = Path(S.DB_PATH)

@@ -4,12 +4,12 @@
 Оцениваемый Docker-образ хакатона его не содержит и в интернет не ходит.
 
 Запуск:  uvicorn school.server:app --host 0.0.0.0 --port 8080
-Откройте http://localhost:8080 — интерфейс с 3D-роботом (school/static/index.html).
+Откройте http://localhost:8080 — интерфейс с роботом (school/static/index.html).
 
 Переменные окружения:
   SCHOOL_DB          путь к базе SQLite (по умолчанию school/school.db)
   ADMIN_LOGIN        логин администратора (admin)
-  ADMIN_PASSWORD     пароль администратора; если не задан — генерируется и печатается в лог
+  ADMIN_PASSWORD     начальный пароль или новый пароль при изменении настройки
   ANTHROPIC_API_KEY  ключ Claude (можно задать и в админ-панели)
   TUTOR_URL          адрес сервиса репетитора на Qwen (http://localhost:8000)
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -41,11 +42,14 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
 from app.leak import is_same_answer, leaks_answer_strict, looks_kazakh, mask_answer  # noqa: E402
 
+from school.voice import reply_text, sign_voice, submit_voice, voice_configured, voice_ticket  # noqa: E402
+
 DB_PATH = os.getenv("SCHOOL_DB", str(ROOT / "school.db"))
 SESSION_DAYS = 30
 POINTS = {1: 3, 2: 2, 3: 1}  # попытка -> баллы; 4-я и дальше — 0
 
 app = FastAPI(title="Robot Ustaz — school platform")
+logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 
 
@@ -118,16 +122,34 @@ def qwen_available() -> bool:
 def init_db() -> None:
     with _lock, db() as con:
         con.executescript(SCHEMA)
+        con.execute("BEGIN IMMEDIATE")
+        login = os.getenv("ADMIN_LOGIN", "admin").strip() or "admin"
+        password = os.getenv("ADMIN_PASSWORD")
+        admin = con.execute("SELECT id, pass_hash FROM users WHERE login=? AND role='admin'", (login,)).fetchone()
         if not con.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
-            login = os.getenv("ADMIN_LOGIN", "admin")
-            password = os.getenv("ADMIN_PASSWORD") or secrets.token_urlsafe(9)
-            con.execute("INSERT INTO users(login,full_name,role,pass_hash,recovery_hash,created) "
-                        "VALUES(?,?,?,?,?,?)", (login, "Administrator", "admin", hash_secret(password),
-                                                hash_secret(new_recovery_code()), time.time()))
-            if not os.getenv("ADMIN_PASSWORD"):
-                print(f"\n*** Создан администратор: логин «{login}», пароль «{password}» — смените его! ***\n",
+            initial_password = password or secrets.token_urlsafe(9)
+            cursor = con.execute("INSERT INTO users(login,full_name,role,pass_hash,recovery_hash,created) "
+                                 "VALUES(?,?,?,?,?,?)", (login, "Administrator", "admin", hash_secret(initial_password),
+                                                         hash_secret(new_recovery_code()), time.time()))
+            admin = con.execute("SELECT id, pass_hash FROM users WHERE id=?", (cursor.lastrowid,)).fetchone()
+            if not password:
+                print(f"\n*** Создан администратор: логин «{login}», пароль «{initial_password}» — смените его! ***\n",
                       flush=True)
-        defaults = {"mode": "claude" if os.getenv("ANTHROPIC_API_KEY") else ("qwen" if qwen_available() else "local"),
+        if password and admin:
+            # Apply a changed deployment secret once, preserving later password changes in the app.
+            key = f"admin_password_config:{login.lower()}"
+            applied = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if applied is None or not check_secret(password, applied["value"]):
+                password_hash = admin["pass_hash"]
+                if not check_secret(password, password_hash):
+                    password_hash = hash_secret(password)
+                    con.execute("UPDATE users SET pass_hash=? WHERE id=?", (password_hash, admin["id"]))
+                    con.execute("DELETE FROM sessions WHERE user_id=?", (admin["id"],))
+                con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (key, password_hash))
+        elif password:
+            logger.warning("ADMIN_LOGIN does not match an existing administrator")
+        defaults = {"mode": "claude" if os.getenv("ANTHROPIC_API_KEY") else ("local" if os.getenv("TUTOR_URL") else "offline"),
                     "anthropic_model": "claude-haiku-5-5",
                     "tutor_url": os.getenv("TUTOR_URL", "http://localhost:8000"),
                     "teacher_code": secrets.token_hex(3).upper()}
@@ -135,11 +157,37 @@ def init_db() -> None:
             con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
 
 
+def clean_key(key: str | None) -> str:
+    """Ключ без пробелов, кавычек, переносов, невидимых символов и лишнего «Bearer»."""
+    key = (key or "").strip().strip("\"'«»“”").strip()
+    if key.lower().startswith("bearer "):
+        key = key[7:]
+    if key.lower().startswith("x-api-key:"):
+        key = key[10:]
+    return re.sub(r"[\s\u200b\u200c\u200d\u2060\ufeff\u00a0]", "", key)
+
+
+def anthropic_keys() -> list[tuple[str, str]]:
+    """Все доступные ключи: (источник, ключ). Сначала админ-панель, затем Secrets/окружение."""
+    out = []
+    with db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key='anthropic_key'").fetchone()
+    if row and clean_key(row["value"]):
+        out.append(("panel", clean_key(row["value"])))
+    env = clean_key(os.getenv("ANTHROPIC_API_KEY"))
+    if env and env not in [k for _, k in out]:
+        out.append(("secrets", env))
+    return out
+
+
+def key_hint(key: str) -> str:
+    return ("…" + key[-4:]) if key else ""
+
+
 def setting(key: str, default: str = "") -> str:
-    if key == "anthropic_key" and os.getenv("ANTHROPIC_API_KEY"):
-        with db() as con:
-            row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return row["value"] if row and row["value"] else os.environ["ANTHROPIC_API_KEY"]
+    if key == "anthropic_key":
+        keys = anthropic_keys()
+        return keys[0][1] if keys else default
     with db() as con:
         row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     return row["value"] if row else default
@@ -487,12 +535,12 @@ Return ONLY a JSON object:
   "check_question": "a question the student can use to check themselves"}}"""
 
 FALLBACK = {
-    "ru": {"diagnosis": "Давай разберём решение по шагам — где-то закралась ошибка.",
+    "ru": {"diagnosis": "Начни с разбора условия и выбери подходящий способ решения.",
            "hint_steps": ["Выпиши, что дано и что нужно найти.",
                           "Вспомни правило или формулу, которая связывает эти величины.",
                           "Проверь каждое вычисление и единицы измерения."],
            "check_question": "Если подставить твой результат в условие, всё сойдётся?"},
-    "kk": {"diagnosis": "Шешуді қадам бойынша талдайық — бір жерде қате бар.",
+    "kk": {"diagnosis": "Есептің шартын талдап, оны шешуге қолайлы тәсілді таңда.",
            "hint_steps": ["Не берілгенін және нені табу керегін жаз.",
                           "Осы шамаларды байланыстыратын ереже немесе формуланы еске түсір.",
                           "Әр есептеуді және өлшем бірліктерін тексер."],
@@ -510,28 +558,52 @@ def _json_from(text: str) -> dict:
         return {}
 
 
-def ask_claude(task, student_answer, subject, lang, correct_answer="") -> dict:
-    key = setting("anthropic_key")
-    if not key:
+SOURCE_NAMES = {"panel": "админ-панель", "secrets": "Secrets"}
+
+
+def claude_post(payload: dict, timeout=(5, 90)) -> dict:
+    """Запрос к Claude. Ключ, который Anthropic отклонил (401/403), меняется на следующий."""
+    keys = anthropic_keys()
+    if not keys:
         raise Err(503, "no_api_key")
+    rejected = []
+    for source, key in keys:
+        resp = requests.post("https://api.anthropic.com/v1/messages", timeout=timeout, json=payload, headers={
+            "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+        if resp.status_code in (401, 403):
+            note = "" if key.startswith("sk-ant-") else ", не похож на ключ Anthropic (должен начинаться с sk-ant-)"
+            rejected.append(f"{SOURCE_NAMES[source]} {key_hint(key)}{note}")
+            continue
+        if resp.status_code != 200:
+            try:
+                msg = resp.json().get("error", {}).get("message", "")
+            except ValueError:
+                msg = resp.text[:200]
+            raise RuntimeError(f"Anthropic API {resp.status_code}: {msg}")
+        return resp.json()
+    raise RuntimeError("Anthropic не принял ключ (401: invalid x-api-key) — " + "; ".join(rejected)
+                       + ". Создайте новый ключ на console.anthropic.com → API keys и вставьте его в Streamlit "
+                         "→ Settings → Secrets строкой ANTHROPIC_API_KEY = \"sk-ant-...\" (или в ⚙️ Настройки).")
+
+
+def ask_claude(task, student_answer, subject, lang, correct_answer="") -> dict:
     user = (f"Subject: {subject}\nTask: {task}\n"
             f"Student answer: {student_answer or '(not given — the student asks for help)'}\n")
     if correct_answer:
         user += f"Reference answer (secret, for checking only): {correct_answer}\n"
-    resp = requests.post("https://api.anthropic.com/v1/messages", timeout=60, headers={
-        "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json={"model": setting("anthropic_model", "claude-haiku-5-5"), "max_tokens": 1200,
-              "system": CLAUDE_SYSTEM.format(lang_name="Kazakh (қазақ тілі)" if lang == "kk" else "Russian"),
-              "messages": [{"role": "user", "content": user}]})
-    if resp.status_code != 200:
-        raise HTTPException(502, f"Anthropic: {resp.text[:300]}")
-    text = "".join(b.get("text", "") for b in resp.json().get("content", []))
-    return _json_from(text)
+    reply = claude_post({"model": setting("anthropic_model", "claude-haiku-5-5"), "max_tokens": 4000,
+                         "system": CLAUDE_SYSTEM.format(lang_name="Kazakh (қазақ тілі)" if lang == "kk" else "Russian"),
+                         "messages": [{"role": "user", "content": user}]})
+    text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
+    data = _json_from(text)
+    if not data:
+        raise RuntimeError("Claude вернул ответ не в формате JSON")
+    return data
 
 
 def ask_local(task, student_answer, subject, lang, correct_answer="") -> dict:
     url = setting("tutor_url", "http://localhost:8000").rstrip("/") + "/tutor"
-    resp = requests.post(url, timeout=35, json={
+    resp = requests.post(url, timeout=(3, 12), json={
         "subject": subject, "language": lang, "task": task,
         "correct_answer": correct_answer or "?", "student_answer": student_answer or "?"})
     if resp.status_code != 200:
@@ -541,6 +613,18 @@ def ask_local(task, student_answer, subject, lang, correct_answer="") -> dict:
 
 _qwen = None
 _qwen_lock = threading.Lock()
+LAST_ERROR: dict = {}          # последняя причина, по которой ИИ-источник не ответил (для админа)
+
+
+def provider_ready(name: str) -> bool:
+    """Источник подсказок можно попробовать: есть ключ / установлен torch / задан адрес сервиса."""
+    if name == "claude":
+        return bool(setting("anthropic_key"))
+    if name == "qwen":
+        return qwen_available()
+    if name == "local":
+        return bool(os.getenv("TUTOR_URL"))
+    return False
 
 
 def ask_qwen(task, student_answer, subject, lang, correct_answer="") -> dict:
@@ -556,21 +640,37 @@ def ask_qwen(task, student_answer, subject, lang, correct_answer="") -> dict:
             _qwen = Tutor(backend="hf", fewshot_k=int(os.getenv("FEWSHOT_K", "1")))
         row = {"subject": subject, "language": lang, "task": task,
                "correct_answer": correct_answer or "?", "student_answer": student_answer or "?"}
-        ans, _raw = _qwen.answer(row)
+        ans, raw = _qwen.answer(row)
+    if raw.startswith("ERROR:"):
+        raise Err(503, "tutor_unavailable")
     return ans.to_dict()
 
 
 def tutor_reply(task, student_answer, subject, lang, correct_answer="") -> dict:
     """Подсказка без ответа. Верный ответ (известный или вычисленный Claude) маскируется."""
     lang = "kk" if lang == "kk" else "ru"
-    mode = setting("mode", "local")
-    try:
-        ask = {"claude": ask_claude, "qwen": ask_qwen}.get(mode, ask_local)
-        data = ask(task, student_answer, subject, lang, correct_answer)
-    except HTTPException:
-        raise
-    except Exception:  # noqa: BLE001 — сеть, таймаут, сервис не запущен
-        raise Err(503, "tutor_unavailable")
+    chosen = setting("mode", "offline")
+    providers = {"claude": ask_claude, "qwen": ask_qwen, "local": ask_local}
+    # выбранный источник, затем остальные доступные — чтобы подсказка была всегда
+    order = [chosen] + [m for m in ("claude", "qwen", "local") if m != chosen and provider_ready(m)]
+    data, mode = {}, "offline"
+    for name in order:
+        ask = providers.get(name)
+        if ask is None:
+            continue
+        try:
+            response = ask(task, student_answer, subject, lang, correct_answer)
+            if not isinstance(response, dict) or not isinstance(response.get("hint_steps"), list) or not any(
+                isinstance(step, str) and step.strip() for step in response["hint_steps"]
+            ):
+                raise ValueError("Invalid tutor response")
+            data, mode = response, name
+            LAST_ERROR.clear()
+            break
+        except Exception as exc:  # подсказка нужна всегда — пробуем следующий источник
+            detail = getattr(exc, "detail", None) or str(exc) or type(exc).__name__
+            LAST_ERROR.update({"mode": name, "error": str(detail)[:300], "time": time.time()})
+            logger.warning("Tutor backend %s failed: %s", name, detail)
     secret = correct_answer or str(data.get("final_answer") or "")
     student_right = bool(student_answer) and bool(secret) and is_same_answer(student_answer, secret)
     fb = FALLBACK[lang]
@@ -588,27 +688,55 @@ def tutor_reply(task, student_answer, subject, lang, correct_answer="") -> dict:
 
     hints = [h for h in (clean(h) for h in (data.get("hint_steps") or [])) if h][:4]
     for h in fb["hint_steps"]:
-        if len(hints) >= 2:
+        if data and len(hints) >= 2:
             break
-        hints.append(h)
+        safe_hint = clean(h)
+        if safe_hint:
+            hints.append(safe_hint)
     return {"diagnosis": clean(data.get("diagnosis")) or fb["diagnosis"], "hint_steps": hints,
             "check_question": clean(data.get("check_question")) or fb["check_question"],
             "student_correct": data.get("student_correct") if not correct_answer else student_right,
             "masked": masked, "mode": mode}
 
 
+def hint_with_ticket(reply: dict, language: str) -> dict:
+    ticket = voice_ticket(reply_text(reply, language), language)
+    if ticket:
+        reply["voice_ticket"] = ticket
+    return reply
+
+
+class VoiceIn(BaseModel):
+    text: str = Field(min_length=1, max_length=3500)
+    language: str = "kk"
+    expires: int
+    signature: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@app.post("/api/voice")
+def play_hint_voice(body: VoiceIn):
+    if (not voice_configured() or not 0 <= body.expires - int(time.time()) <= 900
+            or not hmac.compare_digest(body.signature, sign_voice(body.text, body.expires))):
+        raise Err(403, "voice_unavailable")
+    job = submit_voice(body.text, body.language)
+    if job is None:
+        raise Err(503, "voice_unavailable")
+    return {"audio": job.result()}
+
+
 @app.post("/api/tutor")
 def free_tutor(body: TutorIn, user=Depends(current_user)):
     """Свободная практика: доступна и гостям; ничего не записывается в журнал."""
-    return tutor_reply(body.task, body.student_answer.strip(), body.subject, body.language)
+    return hint_with_ticket(tutor_reply(body.task, body.student_answer.strip(), body.subject, body.language), body.language)
 
 
 @app.post("/api/assignments/{aid}/hint")
 def assignment_hint(aid: int, body: TutorIn, user=Depends(need_user)):
     a = get_assignment(aid)
     get_class(a["class_id"], user)
-    return tutor_reply(a["task"], body.student_answer.strip(), a["subject"], body.language or a["language"],
-                       a["correct_answer"])
+    lang = body.language or a["language"]
+    return hint_with_ticket(tutor_reply(a["task"], body.student_answer.strip(), a["subject"], lang,
+                                  a["correct_answer"]), lang)
 
 
 @app.post("/api/assignments/{aid}/answer")
@@ -629,10 +757,16 @@ def submit_answer(aid: int, body: AnswerIn, user=Depends(need_role("student"))):
                     "updated=excluded.updated", (aid, user["id"], points, attempt, int(correct), time.time()))
     result = {"correct": correct, "attempt": attempt, "points": points,
               "max_points_now": POINTS.get(attempt + 1, 0)}
+    lang = body.language or a["language"]
+    if correct:
+        ticket = voice_ticket(f"Жарайсың! Дұрыс жауап. {points} ұпай." if lang == "kk"
+                              else f"Молодец! Ответ верный. {points} балла.", lang)
+        if ticket:
+            result["voice_ticket"] = ticket
     if not correct:
         try:
-            result["tutor"] = tutor_reply(a["task"], body.answer, a["subject"], body.language or a["language"],
-                                          a["correct_answer"])
+            result["tutor"] = hint_with_ticket(tutor_reply(a["task"], body.answer, a["subject"], lang,
+                                                     a["correct_answer"]), lang)
         except Exception as exc:  # noqa: BLE001 — попытка уже записана, ответ всё равно возвращаем
             result["tutor_error"] = str(getattr(exc, "detail", "tutor_unavailable"))
     return result
@@ -733,16 +867,15 @@ def ai_advice(class_id: int, student_id: int, lang: str = "ru", user=Depends(nee
     summary = [{"title": a["title"], "subject": a["subject"],
                 "points": (st["scores"].get(str(a["id"])) or {}).get("points"),
                 "attempts": (st["scores"].get(str(a["id"])) or {}).get("attempts", 0)} for a in assigns]
-    resp = requests.post("https://api.anthropic.com/v1/messages", timeout=60, headers={
-        "x-api-key": setting("anthropic_key"), "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json={"model": setting("anthropic_model", "claude-haiku-5-5"), "max_tokens": 600,
+    payload = {"model": setting("anthropic_model", "claude-haiku-5-5"), "max_tokens": 2000,
               "messages": [{"role": "user", "content":
                             f"Ты методист. Баллы ученика (3 — с 1-й попытки, 0 — не решил): "
                             f"{json.dumps(summary, ensure_ascii=False)}. Дай 3–4 коротких доброжелательных "
                             f"рекомендации, что повторить и как заниматься. Язык: "
-                            f"{'казахский' if lang == 'kk' else 'русский'}. Верни JSON-массив строк."}]})
+                            f"{'казахский' if lang == 'kk' else 'русский'}. Верни JSON-массив строк."}]}
     try:
-        text = "".join(b.get("text", "") for b in resp.json().get("content", []))
+        reply = claude_post(payload, timeout=(5, 60))
+        text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
         tips = json.loads(re.search(r"\[.*\]", text, re.S).group(0))
         return {"advice": [str(t) for t in tips][:5], "source": "claude"}
     except Exception:  # noqa: BLE001
@@ -798,10 +931,13 @@ def admin_delete(uid: int, user=Depends(need_role("admin"))):
 
 @app.get("/api/admin/settings")
 def admin_get_settings(user=Depends(need_role("admin"))):
-    key = setting("anthropic_key")
+    keys = anthropic_keys()
+    key = keys[0][1] if keys else ""
     return {"mode": setting("mode"), "anthropic_model": setting("anthropic_model"),
             "tutor_url": setting("tutor_url"), "teacher_code": setting("teacher_code"),
-            "anthropic_key_set": bool(key), "anthropic_key_hint": ("…" + key[-4:]) if key else ""}
+            "anthropic_key_set": bool(key), "anthropic_key_hint": key_hint(key),
+            "anthropic_keys": [{"source": src, "hint": key_hint(k), "format_ok": k.startswith("sk-ant-")}
+                               for src, k in keys]}
 
 
 @app.post("/api/admin/settings")
@@ -810,11 +946,22 @@ def admin_set_settings(body: SettingsIn, user=Depends(need_role("admin"))):
         for k, v in body.model_dump().items():
             if v is None:
                 continue
-            if k == "mode" and v not in ("claude", "local", "qwen"):
+            if k == "mode" and v not in ("claude", "local", "qwen", "offline"):
                 raise Err(400, "bad_mode")
+            if k == "anthropic_key":
+                v = clean_key(v)                 # "" — удалить ключ из панели и брать из Secrets
             con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (k, v.strip()))
     return admin_get_settings(user)
+
+
+@app.post("/api/admin/test_tutor")
+def admin_test_tutor(user=Depends(need_role("admin"))):
+    """Пробная подсказка: какой источник ответил и почему другие — нет."""
+    started = time.time()
+    reply = tutor_reply("Вычислите 1/3 + 1/4", "2/7", "math", "ru", "7/12")
+    return {"mode": reply["mode"], "seconds": round(time.time() - started, 1), "error": dict(LAST_ERROR),
+            "voice": voice_configured(), "sample": reply["hint_steps"][:1]}
 
 
 @app.get("/api/config")
@@ -829,5 +976,4 @@ def index():
     return FileResponse(ROOT / "static" / "index.html")
 
 
-# своя 3D-модель: положите school/static/robot.glb — она заменит встроенного робота
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")

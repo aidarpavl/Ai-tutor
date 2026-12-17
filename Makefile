@@ -24,7 +24,7 @@ docker-bench:       ## прогнать бенч против запущенно
 check:              ## быстрая проверка, что всё на месте
 	$(PY) -m bench.run_bench --limit 5 --examples 1
 
-school:             ## школьная платформа с 3D-роботом на http://localhost:8080 (отдельно от образа жюри)
+school:             ## школьная платформа с роботом на http://localhost:8080 (отдельно от образа жюри)
 	$(PY) -m uvicorn school.server:app --host 0.0.0.0 --port 8080
 
 test:               ## тесты конвейера и платформы

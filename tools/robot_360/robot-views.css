@@ -1,0 +1,5 @@
+.robot-image{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;object-position:center;z-index:1}
+.btn[aria-pressed="true"]{outline:2px solid #315dad;outline-offset:-2px}
+.robot-celebrate{animation:robot-celebrate .7s ease-out}
+@keyframes robot-celebrate{35%{filter:brightness(1.2);transform:translateY(-5px)}}
+@media(prefers-reduced-motion:reduce){.robot-celebrate{animation:none}}
