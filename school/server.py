@@ -119,12 +119,21 @@ def qwen_available() -> bool:
     return all(importlib.util.find_spec(m) is not None for m in ("torch", "transformers"))
 
 
+def admin_login_name() -> str:
+    """Логин администратора из настроек: ADMIN_LOGIN или ADMIN_USERNAME (по умолчанию admin)."""
+    return (os.getenv("ADMIN_LOGIN") or os.getenv("ADMIN_USERNAME") or "admin").strip() or "admin"
+
+
+def admin_secret_password() -> str:
+    return (os.getenv("ADMIN_PASSWORD") or "").strip().strip('"').strip("'")
+
+
 def init_db() -> None:
     with _lock, db() as con:
         con.executescript(SCHEMA)
         con.execute("BEGIN IMMEDIATE")
-        login = os.getenv("ADMIN_LOGIN", "admin").strip() or "admin"
-        password = os.getenv("ADMIN_PASSWORD")
+        login = admin_login_name()
+        password = admin_secret_password() or None
         admin = con.execute("SELECT id, pass_hash FROM users WHERE login=? AND role='admin'", (login,)).fetchone()
         if not con.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
             initial_password = password or secrets.token_urlsafe(9)
@@ -282,6 +291,8 @@ class PasswordIn(BaseModel):
 def register(body: RegisterIn):
     if not LOGIN_RE.match(body.login):
         raise Err(400, "bad_login")
+    if body.login.strip().lower() == admin_login_name().lower():
+        raise Err(409, "login_taken")
     if body.role not in ("student", "teacher"):
         raise Err(400, "bad_role")
     if body.role == "teacher" and body.teacher_code.strip().upper() != setting("teacher_code").upper():
@@ -300,11 +311,36 @@ def register(body: RegisterIn):
     return {"token": make_session(uid), "user": public(user), "recovery_code": code}
 
 
+def secret_admin_login(body: "LoginIn"):
+    """Пароль администратора из Secrets (ADMIN_PASSWORD) открывает вход всегда — даже если в базе
+    сохранён другой пароль (база создана раньше, пароль сгенерирован случайно и т.п.)."""
+    secret = admin_secret_password()
+    if not (body.admin and secret and body.login.strip().lower() == admin_login_name().lower()):
+        return None
+    if not (hmac.compare_digest(body.password, secret) or hmac.compare_digest(body.password.strip(), secret)):
+        return None
+    with _lock, db() as con:
+        row = con.execute("SELECT * FROM users WHERE login=?", (admin_login_name(),)).fetchone()
+        if row and row["role"] != "admin":
+            logger.warning("Login %s belongs to a non-admin account; admin access refused", row["login"])
+            return None
+        if not row:
+            con.execute("INSERT INTO users(login,full_name,role,pass_hash,recovery_hash,created) VALUES(?,?,?,?,?,?)",
+                        (admin_login_name(), "Administrator", "admin", hash_secret(secret),
+                         hash_secret(new_recovery_code()), time.time()))
+            row = con.execute("SELECT * FROM users WHERE login=?", (admin_login_name(),)).fetchone()
+    return row
+
+
 @app.post("/api/login")
 def login(body: LoginIn):
     throttle(body.login)
     with db() as con:
         row = con.execute("SELECT * FROM users WHERE login=?", (body.login.strip(),)).fetchone()
+    admin_row = secret_admin_login(body) if not (row and check_secret(body.password, row["pass_hash"])) else None
+    if admin_row is not None:
+        _failed.pop(body.login.lower(), None)
+        return {"token": make_session(admin_row["id"]), "user": public(dict(admin_row))}
     if not row or not check_secret(body.password, row["pass_hash"]):
         _failed.setdefault(body.login.lower(), []).append(time.time())
         raise Err(401, "bad_credentials")
@@ -602,10 +638,16 @@ def ask_claude(task, student_answer, subject, lang, correct_answer="") -> dict:
 
 
 def ask_local(task, student_answer, subject, lang, correct_answer="") -> dict:
-    url = setting("tutor_url", "http://localhost:8000").rstrip("/") + "/tutor"
-    resp = requests.post(url, timeout=(3, 12), json={
-        "subject": subject, "language": lang, "task": task,
-        "correct_answer": correct_answer or "?", "student_answer": student_answer or "?"})
+    base = setting("tutor_url", "http://localhost:8000").rstrip("/")
+    url = base + "/tutor"
+    try:
+        resp = requests.post(url, timeout=(3, 30), json={
+            "subject": subject, "language": lang, "task": task,
+            "correct_answer": correct_answer or "?", "student_answer": student_answer or "?"})
+    except requests.ConnectionError:
+        hint = (" Адрес localhost работает только на том же компьютере, где запущен Docker-сервис; "
+                "на Streamlit Cloud его нет — выберите Claude API." if re.search(r"//(localhost|127\.0\.0\.1)", base) else "")
+        raise RuntimeError(f"Сервис Qwen /tutor по адресу {base} не запущен или недоступен.{hint}") from None
     if resp.status_code != 200:
         raise HTTPException(502, f"tutor: {resp.text[:300]}")
     return resp.json()
@@ -653,7 +695,7 @@ def tutor_reply(task, student_answer, subject, lang, correct_answer="") -> dict:
     providers = {"claude": ask_claude, "qwen": ask_qwen, "local": ask_local}
     # выбранный источник, затем остальные доступные — чтобы подсказка была всегда
     order = [chosen] + [m for m in ("claude", "qwen", "local") if m != chosen and provider_ready(m)]
-    data, mode = {}, "offline"
+    data, mode, failures = {}, "offline", []
     for name in order:
         ask = providers.get(name)
         if ask is None:
@@ -668,9 +710,17 @@ def tutor_reply(task, student_answer, subject, lang, correct_answer="") -> dict:
             LAST_ERROR.clear()
             break
         except Exception as exc:  # подсказка нужна всегда — пробуем следующий источник
-            detail = getattr(exc, "detail", None) or str(exc) or type(exc).__name__
-            LAST_ERROR.update({"mode": name, "error": str(detail)[:300], "time": time.time()})
+            detail = str(getattr(exc, "detail", None) or exc or type(exc).__name__)
+            if detail == "no_api_key":
+                detail = "ключ Anthropic не задан (Streamlit → Settings → Secrets: ANTHROPIC_API_KEY)"
+            failures.append({"mode": name, "error": detail[:400]})
             logger.warning("Tutor backend %s failed: %s", name, detail)
+    if not data:
+        if "claude" not in order:
+            failures.append({"mode": "claude", "error": "ключ Anthropic не задан (Streamlit → Settings → Secrets: ANTHROPIC_API_KEY)"})
+        LAST_ERROR.clear()
+        LAST_ERROR.update({"mode": ", ".join(f["mode"] for f in failures), "time": time.time(), "all": failures,
+                           "error": " | ".join(f"{f['mode']}: {f['error']}" for f in failures)})
     secret = correct_answer or str(data.get("final_answer") or "")
     student_right = bool(student_answer) and bool(secret) and is_same_answer(student_answer, secret)
     fb = FALLBACK[lang]
@@ -958,10 +1008,31 @@ def admin_set_settings(body: SettingsIn, user=Depends(need_role("admin"))):
 @app.post("/api/admin/test_tutor")
 def admin_test_tutor(user=Depends(need_role("admin"))):
     """Пробная подсказка: какой источник ответил и почему другие — нет."""
-    started = time.time()
-    reply = tutor_reply("Вычислите 1/3 + 1/4", "2/7", "math", "ru", "7/12")
-    return {"mode": reply["mode"], "seconds": round(time.time() - started, 1), "error": dict(LAST_ERROR),
-            "voice": voice_configured(), "sample": reply["hint_steps"][:1]}
+    checks = []
+    for name, ask in (("claude", ask_claude), ("local", ask_local), ("qwen", None)):
+        started = time.time()
+        if name == "qwen":                     # модель не грузим — только проверяем, можно ли
+            ok = qwen_available()
+            checks.append({"mode": name, "ok": ok, "seconds": 0,
+                           "error": "" if ok else "torch/transformers не установлены (на Streamlit Cloud — нормально)"})
+            continue
+        if name == "claude" and not anthropic_keys():
+            checks.append({"mode": name, "ok": False, "seconds": 0,
+                           "error": "ключ Anthropic не задан (Streamlit → Settings → Secrets: ANTHROPIC_API_KEY)"})
+            continue
+        try:
+            r = ask("Вычислите 1/3 + 1/4", "2/7", "math", "ru", "7/12")
+            ok = isinstance(r, dict) and bool(r.get("hint_steps"))
+            checks.append({"mode": name, "ok": ok, "seconds": round(time.time() - started, 1), "error": "" if ok else "пустой ответ"})
+        except Exception as exc:  # noqa: BLE001
+            detail = str(getattr(exc, "detail", None) or exc)
+            checks.append({"mode": name, "ok": False, "seconds": round(time.time() - started, 1), "error": detail[:400]})
+    working = next((c["mode"] for c in checks if c["ok"]), None)
+    return {"chosen": setting("mode"), "checks": checks, "working": working, "voice": voice_configured(),
+            # совместимость со старым интерфейсом
+            "mode": working or "offline", "seconds": next((c["seconds"] for c in checks if c["ok"]), 0),
+            "error": {"mode": ", ".join(c["mode"] for c in checks if not c["ok"]),
+                      "error": " | ".join(f"{c['mode']}: {c['error']}" for c in checks if not c["ok"])}}
 
 
 @app.get("/api/config")

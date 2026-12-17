@@ -230,3 +230,72 @@ def test_rejected_panel_key_falls_back_to_secrets_key(client, monkeypatch):
         s.ask_claude("2+3", "6", "math", "ru")
     assert "401" in str(e.value) and "sk-ant-" in str(e.value) and "console.anthropic.com" in str(e.value)
     assert s.clean_key(' Bearer sk-ant-x​\n') == "sk-ant-x"
+
+
+def test_local_service_down_explains_and_lists_all_sources(tmp_path, monkeypatch):
+    """Режим «Qwen на отдельном сервисе», localhost недоступен, ключа нет: подсказка всё равно есть,
+    админ видит обе причины, проверка показывает каждый источник."""
+    import importlib
+    monkeypatch.setenv("SCHOOL_DB", str(tmp_path / "l.db"))
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("TUTOR_URL", raising=False)
+    import school.server as s
+    s = importlib.reload(s)
+
+    def refused(*a, **k):
+        raise s.requests.ConnectionError("Connection refused")
+
+    monkeypatch.setattr(s.requests, "post", refused)
+    with s.db() as con:
+        con.execute("UPDATE settings SET value='local' WHERE key='mode'")
+    reply = s.tutor_reply("2+3", "6", "math", "ru")
+    assert reply["mode"] == "offline" and reply["hint_steps"]
+    modes = [f["mode"] for f in s.LAST_ERROR["all"]]
+    assert modes == ["local", "claude"]
+    assert "localhost" in s.LAST_ERROR["all"][0]["error"] and "Claude API" in s.LAST_ERROR["all"][0]["error"]
+    assert "ANTHROPIC_API_KEY" in s.LAST_ERROR["all"][1]["error"]
+
+    admin = s.current_user("Bearer " + s.login(s.LoginIn(login="admin", password="admin-pass", admin=True))["token"])
+    r = s.admin_test_tutor(user=admin)
+    assert [c["mode"] for c in r["checks"]] == ["claude", "local", "qwen"] and r["working"] is None
+
+
+def test_admin_secret_password_always_works(tmp_path, monkeypatch):
+    """База создана раньше (пароль админа случайный), потом в Secrets задали ADMIN_PASSWORD:
+    вход по паролю из Secrets работает; ADMIN_USERNAME понимается; чужой пароль — нет."""
+    import importlib
+    monkeypatch.setenv("SCHOOL_DB", str(tmp_path / "a.db"))
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("ADMIN_LOGIN", raising=False)
+    import school.server as s
+    s = importlib.reload(s)                                   # админ создан со случайным паролем
+    with s.db() as con:                                       # имитируем «пароль сменили в приложении»
+        con.execute("UPDATE users SET pass_hash=? WHERE role='admin'", (s.hash_secret("old-in-app"),))
+    monkeypatch.setenv("ADMIN_PASSWORD", " Secret-123 ")
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    r = s.login(s.LoginIn(login="admin", password="Secret-123", admin=True))
+    assert r["user"]["role"] == "admin"
+    assert s.login(s.LoginIn(login="ADMIN", password="old-in-app", admin=True))["user"]["role"] == "admin"
+    import pytest
+    with pytest.raises(s.HTTPException) as e:
+        s.login(s.LoginIn(login="admin", password="wrong", admin=True))
+    assert e.value.detail == "bad_credentials"
+    with pytest.raises(s.HTTPException) as e:                 # обычный вход для админа — через вкладку «Админ»
+        s.login(s.LoginIn(login="admin", password="Secret-123", admin=False))
+    with pytest.raises(s.HTTPException) as e:
+        s.register(s.RegisterIn(login="admin", password="xxxxxx", full_name="Хакер"))
+    assert e.value.detail == "login_taken"
+
+
+def test_admin_created_from_secret_if_missing(tmp_path, monkeypatch):
+    import importlib
+    monkeypatch.setenv("SCHOOL_DB", str(tmp_path / "b.db"))
+    monkeypatch.setenv("ADMIN_PASSWORD", "first-pass")
+    import school.server as s
+    s = importlib.reload(s)
+    with s.db() as con:                                       # админа удалили / переименовали
+        con.execute("UPDATE users SET login='other_admin' WHERE role='admin'")
+    monkeypatch.setenv("ADMIN_LOGIN", "boss")
+    monkeypatch.setenv("ADMIN_PASSWORD", "boss-pass")
+    assert s.login(s.LoginIn(login="boss", password="boss-pass", admin=True))["user"]["role"] == "admin"
