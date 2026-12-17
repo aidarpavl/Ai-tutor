@@ -1,0 +1,13 @@
+# Тема Streamlit-версии (streamlit_app/streamlit_app.py). На образ жюри не влияет.
+[theme]
+primaryColor = "#1e3a8a"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#eef2f8"
+textColor = "#0f172a"
+font = "sans serif"
+
+[server]
+maxUploadSize = 20
+
+[browser]
+gatherUsageStats = false
